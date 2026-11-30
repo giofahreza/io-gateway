@@ -4,9 +4,9 @@
 // Server speaking JSON-RPC JSONL on stdio. It never reads real credentials,
 // calls a provider, or starts a Wham mock.
 //
-// Usage: cargo build --bin io-gateway && node scripts/test-codex-reset-credit-automation.mjs
+// Run once normally and once with CODEX_RESET_CREDIT_TEST_EXTERNAL=1.
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs/promises';
 import net from 'node:net';
@@ -15,6 +15,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const external = process.env.CODEX_RESET_CREDIT_TEST_EXTERNAL === '1';
 const gatewayBinary = path.resolve(
   process.env.CODEX_RESET_CREDIT_TEST_GATEWAY_BINARY
     || path.join(repository, 'target/debug/io-gateway'),
@@ -47,6 +48,13 @@ const secrets = [
   'fixture-reset-credit-zero-token',
   'fixture-reset-credit-unknown-token',
 ];
+function fixtureToken(account) {
+  const payload = Buffer.from(JSON.stringify({
+    'https://api.openai.com/auth': {chatgpt_account_id: account},
+  })).toString('base64url');
+  return 'fixture.' + payload + '.signature';
+}
+if (external) secrets.push(...Object.values(accounts).map(fixtureToken));
 const normalCredit = 'fixture-normal-credit';
 const zeroCredit = 'fixture-zero-count-forged-credit';
 const unknownCredit = 'fixture-unknown-natural-reset-credit';
@@ -122,7 +130,8 @@ const zeroCredit = 'fixture-zero-count-forged-credit';
 const unknownCredit = 'fixture-unknown-natural-reset-credit';
 const home = process.env.CODEX_HOME || '';
 const profile = path.basename(home);
-const account = accounts[profile];
+const external = profile.startsWith('session-');
+let account = accounts[profile];
 const stateFile = path.join(path.dirname(home), '.fake-app-server-state.json');
 
 function readState() {
@@ -158,7 +167,7 @@ function rateLimitResult() {
   const value = readState();
   const codex = {};
   codex.limitId = 'codex';
-  if (account === accounts.normal && value.normalResetApplied) {
+  if (account === accounts.normal && (value.normalResetApplied || value.normalLimitCleared)) {
     codex.rateLimitReachedType = null;
     codex.primary = { resetAfterSeconds: 20 * 60 };
   } else {
@@ -183,11 +192,11 @@ function rateLimitResult() {
 if (process.argv.slice(2).join(' ') !== 'app-server --stdio -c cli_auth_credentials_store="file"') {
   fail('gateway did not launch app-server with its fixed file-credential isolation override');
 }
-if (!account) fail('gateway selected an unknown managed fake profile');
+if (!external && !account) fail('gateway selected an unknown managed fake profile');
 if (process.env.HOME !== home || process.env.CODEX_SQLITE_HOME !== home || process.cwd() !== home) {
   fail('gateway did not isolate the fake child in its managed profile');
 }
-record({ kind: 'launch', account, profile });
+if (!external) record({ kind: 'launch', account, profile });
 
 const lines = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 for await (const line of lines) {
@@ -202,8 +211,18 @@ for await (const line of lines) {
     }
     if (typeof id !== 'number') fail('expected a numeric JSON-RPC request id');
     if (method === 'initialize') {
+      if (external && request.params?.capabilities?.experimentalApi !== true) fail('external login requires the experimental API capability');
       record({ kind: 'request', account, method });
       response(id, { capabilities: {} });
+    } else if (method === 'account/login/start') {
+      if (!external || request.params?.type !== 'chatgptAuthTokens') fail('unexpected login type');
+      account = request.params.chatgptAccountId;
+      if (!Object.values(accounts).includes(account)) fail('gateway selected an unknown account');
+      const payload = Buffer.from(JSON.stringify({ 'https://api.openai.com/auth': {chatgpt_account_id: account} })).toString('base64url');
+      if (request.params.accessToken !== 'fixture.' + payload + '.signature') fail('token and account do not match');
+      record({ kind: 'launch', account, profile });
+      record({ kind: 'request', account, method });
+      response(id, {type:'chatgptAuthTokens'});
     } else if (method === 'account/read') {
       if (request.params?.refreshToken !== false) fail('account/read requested an unsafe refresh');
       record({ kind: 'request', account, method });
@@ -346,6 +365,7 @@ try {
   }
   await writePrivate(stateFile, {
     normalResetApplied: false,
+    normalLimitCleared: false,
     consumeCalls: [],
     events: [],
     failures: [],
@@ -356,15 +376,15 @@ try {
 
   await writePrivate(path.join(authDirectory, 'normal.json'), {
     type: 'codex', account_id: accounts.normal, label: 'Synthetic normal',
-    access_token: 'fixture-reset-credit-normal-token',
+    access_token: external ? fixtureToken(accounts.normal) : 'fixture-reset-credit-normal-token',
   });
   await writePrivate(path.join(authDirectory, 'zero.json'), {
     type: 'codex', account_id: accounts.zero, label: 'Synthetic zero',
-    access_token: 'fixture-reset-credit-zero-token',
+    access_token: external ? fixtureToken(accounts.zero) : 'fixture-reset-credit-zero-token',
   });
   await writePrivate(path.join(authDirectory, 'unknown.json'), {
     type: 'codex', account_id: accounts.unknown, label: 'Synthetic unknown',
-    access_token: 'fixture-reset-credit-unknown-token',
+    access_token: external ? fixtureToken(accounts.unknown) : 'fixture-reset-credit-unknown-token',
   });
   await writePrivate(configFile, {
     listen: '127.0.0.1:' + gatewayPort,
@@ -376,6 +396,7 @@ try {
     auth_dir: authDirectory,
     codex_reset_credit_app_server: {
       experimental_opt_in: true,
+      use_gateway_tokens: external,
       command: fakeCodex,
       profile_root: profileRoot,
       profiles: Object.values(accounts).map(account => ({
@@ -399,6 +420,56 @@ try {
     { redirect: 'manual', signal: AbortSignal.timeout(2_000) },
   );
   assert.equal(unsafeGet.status, 405, 'reset-credit redemption must reject state-changing GET requests');
+  if (external) {
+    const readiness = await admin('/admin/codex/reset-credit-readiness?' + new URLSearchParams({
+      account_key:'codex:account_id:' + accounts.normal,
+    }));
+    assert.equal(readiness.status, 200, 'read-only readiness check failed: ' + redact(readiness.text));
+    assert.equal(readiness.value?.available_credit_count, 1);
+    assert.equal(readiness.value?.rate_limit_reached, true);
+    assert.equal((await state()).consumeCalls.length, 0, 'readiness must never consume a credit');
+    assert.equal((await admin('/admin/codex/reset-credit-automation')).value?.actions.length, 0,
+      'readiness must not register a durable action');
+    const stale = await fetch(gatewayBase + '/codex/rate-limit-reset-credit/consume', {
+      method: 'POST', headers: {'content-type':'application/x-www-form-urlencoded'},
+      body: new URLSearchParams({file_name:'normal.json', credit_id:'fixture-stale-credit'}),
+      signal: AbortSignal.timeout(12_000),
+    });
+    const staleResult = await stale.json();
+    assert.equal(staleResult.ok, false);
+    assert.match(staleResult.message, /no longer available.*refresh/i);
+    assert.equal((await state()).consumeCalls.length, 0, 'a stale selected credit must never be consumed');
+    assert.equal((await admin('/admin/codex/reset-credit-automation')).value?.actions.length, 0,
+      'a stale selected credit must never register an action');
+    const clearedState = await state();
+    clearedState.normalLimitCleared = true;
+    await writePrivate(stateFile, clearedState);
+    const deferred = await fetch(gatewayBase + '/codex/rate-limit-reset-credit/consume', {
+      method:'POST', headers:{'content-type':'application/x-www-form-urlencoded'},
+      body:new URLSearchParams({file_name:'normal.json',credit_id:normalCredit}),
+      signal:AbortSignal.timeout(12_000),
+    });
+    const deferredBody = await deferred.json();
+    assert.equal(deferredBody.outcome, 'deferred', 'an unreached limit must retain the credit');
+    assert.equal((await state()).consumeCalls.length, 0, 'an unreached limit must never consume a credit');
+    const deferredQuota = await admin('/quota.json');
+    const deferredAccount = deferredQuota.value?.accounts?.find(a => a.account_id === accounts.normal);
+    assert.equal(deferredAccount?.reset_credit_blocking_action?.trigger, 'manual');
+    assert.equal(deferredAccount?.reset_credit_blocking_action?.credit_id, normalCredit);
+    assert.equal(deferredAccount?.reset_credit_blocking_action?.state, 'deferred');
+    const reachedState = await state();
+    reachedState.normalLimitCleared = false;
+    await writePrivate(stateFile, reachedState);
+    const response = await fetch(gatewayBase + '/codex/rate-limit-reset-credit/consume', {
+      method: 'POST',
+      headers: {'content-type':'application/x-www-form-urlencoded'},
+      body: new URLSearchParams({file_name:'normal.json', credit_id:normalCredit}),
+      signal: AbortSignal.timeout(12_000),
+    });
+    const body = await response.json();
+    assert.equal(response.status, 200, 'manual reset route failed: ' + redact(JSON.stringify(body)));
+    assert.equal(body.ok, true, 'manual reset was not verified: ' + redact(JSON.stringify(body)));
+  }
   // The worker's first tick is intentionally immediate. Let the empty pass
   // finish before adding policies so this test models a clean restart rather
   // than killing a worker while it legitimately owns a short scan lease.
@@ -452,6 +523,13 @@ try {
   assert.ok(uuidV4(consume.idempotencyKey), 'gateway did not generate a UUID v4 idempotency key');
   assert.ok(fake.events.some(event => event.method === 'account/rateLimits/read'));
   assert.ok(fake.events.some(event => event.method === 'account/rateLimitResetCredit/consume'));
+  if (external) {
+    assert.ok(fake.events.some(event => event.method === 'account/login/start'));
+    assert.equal((await fs.readdir(profileRoot)).filter(name => name.startsWith('session-')).length, 0,
+      'temporary external-token profiles must be cleaned up');
+    assert.equal(fake.events.some(event => JSON.stringify(event).includes('fixture.')), false,
+      'test state must never contain an access token');
+  }
   assert.equal(fake.events.some(event => event.kind === 'unexpected_request'), false);
   assert.ok(fake.events.filter(event => event.kind === 'launch')
     .every(event => Object.values(accounts).includes(event.account)));
@@ -468,6 +546,47 @@ try {
   assert.equal(unknown.state, 'deferred');
   assert.equal(unknown.last_outcome, 'deferred_natural_reset_unknown');
   assert.equal(unknown.submitted_at, null);
+
+  // The fixture is isolated from production: model a previously ambiguous
+  // action and verify that the dashboard/API expose and acknowledge it while
+  // retaining its history and making no additional consume call.
+  if (external) {
+    const fixtureDb = path.join(authDirectory, 'api-key-policy.sqlite3');
+    execFileSync('python3', ['-c', String.raw`
+import sqlite3,sys
+c=sqlite3.connect(sys.argv[1])
+c.execute("UPDATE codex_reset_credit_actions SET state='manual_review',lease_owner=NULL,lease_expires_at=NULL,last_outcome='verification_failed' WHERE id=?", (sys.argv[2],))
+c.commit()
+`, fixtureDb, unknown.id]);
+    await eventually(async () => {
+      const q = await admin('/quota.json');
+      const a = q.value?.accounts?.find(item => item.account_id === accounts.unknown);
+      const snapshot = await admin('/dashboard/snapshot.json');
+      const snapAccount = snapshot.value?.quotas?.codex?.accounts?.find(item => item.account_id === accounts.unknown);
+      return a?.reset_credit_blocking_action?.state === 'manual_review'
+        && snapAccount?.reset_credit_blocking_action?.state === 'manual_review';
+    }, 'dashboard did not expose the unresolved fixture action');
+    const beforeReview = (await state()).consumeCalls.length;
+    const wrong = await admin('/admin/codex/reset-credit-review', {
+      account_key:'codex:account_id:' + accounts.normal, action_id:unknown.id,
+    });
+    assert.equal(wrong.value?.ok, false, 'review must not acknowledge another account');
+    const reviewed = await admin('/admin/codex/reset-credit-review', {
+      account_key:'codex:account_id:' + accounts.unknown, action_id:unknown.id,
+    });
+    assert.equal(reviewed.value?.ok, true, 'valid manual review was not recorded');
+    const q = await admin('/quota.json');
+    const a = q.value.accounts.find(item => item.account_id === accounts.unknown);
+    assert.equal(a.reset_credit_blocking_action, undefined, 'reviewed action still blocks the account');
+    const snapshotAfterReview = await admin('/dashboard/snapshot.json');
+    const snapAccount = snapshotAfterReview.value.quotas.codex.accounts.find(item => item.account_id === accounts.unknown);
+    assert.equal(snapAccount.reset_credit_blocking_action, undefined, 'dashboard snapshot retained the reviewed gate');
+    const history = await admin('/admin/codex/reset-credit-automation');
+    assert.equal(actionFor(history.value.actions, accounts.unknown).state, 'manual_review',
+      'acknowledgment must preserve the ambiguous historical outcome');
+    assert.equal((await state()).consumeCalls.length, beforeReview,
+      'review acknowledgment must never consume a credit');
+  }
 
   process.stdout.write('PASS Codex reset-credit local App Server JSONL smoke test\n');
   process.stdout.write('Verified one exact-credit UUID-idempotent JSON-RPC consume, zero-count fail-closed behavior, and unknown-reset deferral.\n');

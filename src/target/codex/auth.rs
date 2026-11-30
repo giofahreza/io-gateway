@@ -172,7 +172,7 @@ fn parse_jwt_email(id_token: &str) -> Option<String> {
         })
 }
 
-fn parse_jwt_account_id(id_token: &str) -> Option<String> {
+pub(crate) fn parse_jwt_account_id(id_token: &str) -> Option<String> {
     let parts: Vec<&str> = id_token.split('.').collect();
     if parts.len() != 3 {
         return None;

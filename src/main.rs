@@ -1174,6 +1174,11 @@ struct CodexResetCreditAppServerConfig {
     /// explicit so merely adding a command/profile cannot spend a credit.
     #[serde(default)]
     experimental_opt_in: bool,
+    /// Use the gateway's own ChatGPT access token with App Server's
+    /// experimental external-token login instead of a separately managed
+    /// Codex profile. Each launch still uses a private temporary home.
+    #[serde(default)]
+    use_gateway_tokens: bool,
     #[serde(default)]
     profiles: Vec<CodexResetCreditAppServerProfile>,
 }
@@ -2267,6 +2272,14 @@ async fn main() {
         .route(
             "/admin/codex/reset-credit-automation",
             any(admin_codex_reset_credit_automation_route),
+        )
+        .route(
+            "/admin/codex/reset-credit-readiness",
+            axum::routing::get(admin_codex_reset_credit_readiness_route),
+        )
+        .route(
+            "/admin/codex/reset-credit-review",
+            axum::routing::post(admin_codex_reset_credit_review_route),
         )
         .route("/admin/account-routing", any(admin_account_routing_route))
         .route(
@@ -8378,7 +8391,7 @@ async fn dashboard() -> impl IntoResponse {
       function renderCodexResetCredits(a, quota, provider) {
         provider = provider || 'codex';
         var summary = quota && quota.rate_limit_reset_credits;
-        if (!summary) return provider === 'claude' ? '<div class="muted quota-status">Reset limits: not reported by Claude for this account.</div>' : '';
+        if (!summary) return provider === 'claude' ? '<div class="muted quota-status">Reset limits: not reported by Claude for this account.</div>' : (quota ? '<div class="muted quota-status">Reset credits: temporarily unavailable.</div>' : '');
         var label = accountLabel(a);
         var fileArg = escapeHtml(jsString(a && a.file_name || ''));
         var labelArg = escapeHtml(jsString(label));
@@ -8392,9 +8405,29 @@ async fn dashboard() -> impl IntoResponse {
         if (!Number.isFinite(count)) count = credits.length;
         count = Math.max(0, count);
         var html = '<details class="reset-credit-details muted"' + detailToggleAttrs('resetCredits', key) + '><summary>Available reset limit <span class="reset-credit-count">(' + count + ')</span></summary>';
-        var action = quota && quota.last_reset_action;
-        var blocked = action && (action.state === 'submitted' || action.state === 'manual_review');
-        if (action) html += '<div class="quota-status">Last reset: ' + escapeHtml(action.state) + ' · ' + escapeHtml(action.updated_at) + (blocked ? '. Review in Claude before another reset.' : '') + '</div>';
+        var action = quota && (provider === 'codex' ? quota.reset_credit_blocking_action : quota.last_reset_action);
+        var retryableManual = provider === 'codex' && action && action.trigger === 'manual'
+          && (action.state === 'pending' || action.state === 'deferred');
+        var blocked = provider === 'codex'
+          ? (!!action && !retryableManual) || !!(quota && quota.reset_credit_action_unavailable)
+          : action && (action.state === 'submitted' || action.state === 'manual_review');
+        if (provider === 'codex' && quota && quota.reset_credit_action_unavailable) {
+          html += '<div class="quota-status">Reset history is temporarily unavailable. Try again later.</div>';
+        } else if (provider === 'codex' && action) {
+          var stateLabel = String(action.state || '').replaceAll('_', ' ');
+          html += '<div class="quota-status">Previous reset: ' + escapeHtml(stateLabel) + ' · ' + escapeHtml(action.updated_at || '') + '.</div>';
+          if (action.state === 'manual_review') {
+            var reviewAccount = 'codex:account_id:' + String(a && a.account_id || '');
+            html += '<div class="quota-status">The outcome is unknown. Check your ChatGPT reset history before continuing.</div>'
+              + '<button type="button" class="mini-btn secondary-button" onclick="reviewCodexReset(' + escapeHtml(jsString(reviewAccount)) + ', ' + escapeHtml(jsString(action.id || '')) + ')">Mark reviewed</button>';
+          } else if (retryableManual) {
+            html += '<div class="quota-status">The previous manual reset is waiting for an eligible limit. You can retry the same credit.</div>';
+          } else {
+            html += '<div class="quota-status">A previous reset is pending or awaiting reconciliation. Another reset cannot start yet.</div>';
+          }
+        } else if (action) {
+          html += '<div class="quota-status">Last reset: ' + escapeHtml(action.state) + ' · ' + escapeHtml(action.updated_at) + (blocked ? '. Review in Claude before another reset.' : '') + '</div>';
+        }
         if (count <= 0 && !credits.length) {
           return html + '<div class="quota-status reset-credit-empty">No usage limit resets available</div></details>';
         }
@@ -8421,7 +8454,9 @@ async fn dashboard() -> impl IntoResponse {
               + '<button type="button" class="mini-btn secondary-button" onclick="copyTextToClipboard(' + idArg + ', \'Reset credit ID copied\')">Copy ID</button>'
               + '</div>'
             : '<div class="reset-credit-meta">A concrete credit ID is required to redeem safely.</div>';
-          var canRedeem = count > 0 && id && a && a.enabled !== false && !blocked && (provider !== 'claude' || credit.usable_now === true);
+          var canRedeem = count > 0 && id && a && a.enabled !== false && !blocked
+            && (!retryableManual || id === String(action.credit_id || ''))
+            && (provider !== 'claude' || credit.usable_now === true);
           var redeemControl = canRedeem
             ? '<button type="button" class="mini-btn secondary-button" onclick="redeemUsageReset(' + fileArg + ', ' + labelArg + ', ' + accountArg + ', ' + escapeHtml(jsString(id)) + ', ' + escapeHtml(jsString(title)) + ', ' + escapeHtml(jsString(provider)) + ', ' + escapeHtml(jsString(credit.program || '')) + ')">Reset limit</button>'
             : '';
@@ -11804,6 +11839,25 @@ async fn dashboard() -> impl IntoResponse {
           notify('Refresh failed: ' + (err && err.message ? err.message : err), 'error', 7000);
         }
       }
+      function reviewCodexReset(accountKey, actionId) {
+        openCredentialActionConfirm({
+          title: 'Mark previous reset reviewed?',
+          message: 'Check your ChatGPT reset history first. The previous outcome remains unknown. Marking it reviewed allows another manual reset and any enabled automatic scheduling to proceed.',
+          approveLabel: 'Mark reviewed',
+          run: async function() {
+            const res = await adminFetch('/admin/codex/reset-credit-review', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ account_key: accountKey, action_id: actionId })
+            });
+            if (!res) return;
+            const data = await res.json();
+            notify(data.message || 'Review recorded', data.ok === false ? 'error' : 'success');
+            invalidateDashboardSnapshot();
+            const snapshot = await refreshDashboardSnapshot(true);
+            if (snapshot) renderDashboardSnapshot();
+          }
+        });
+      }
       function redeemCodexReset(fileName, label, accountId, creditId, creditTitle) {
         return redeemUsageReset(fileName, label, accountId, creditId, creditTitle, 'codex', '');
       }
@@ -12411,10 +12465,79 @@ async fn admin_api_keys_revoke_route(
     .into_response()
 }
 
-/// Read or update the durable, per-account policy for expiry-driven Codex
-/// reset-credit redemption.  This is deliberately an administrator-only
-/// surface: a reset credit is owned by the upstream ChatGPT account rather
-/// than by the caller that happens to observe it in a quota response.
+#[derive(Deserialize)]
+struct CodexResetCreditReadinessQuery {
+    account_key: String,
+}
+
+/// Probe the actual App Server account and credit state without registering
+/// an action or consuming a reset credit.
+async fn admin_codex_reset_credit_readiness_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<CodexResetCreditReadinessQuery>,
+) -> Response {
+    if let Some(response) = require_admin_session_json(&state, &headers) {
+        return response;
+    }
+    if let Err(message) =
+        codex_reset_credit::validate_automation_account_key(&state, &query.account_key)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok":false,"message":message})),
+        )
+            .into_response();
+    }
+    match target::codex::quota::fresh_rate_limit_reset_state(&state, &query.account_key).await {
+        Ok(fresh) => Json(serde_json::json!({
+            "ok": true,
+            "available_credit_count": fresh.available_credit_count,
+            "credit_details_available": fresh.credits.is_some(),
+            "rate_limit_reached": fresh.rate_limit_reached,
+        }))
+        .into_response(),
+        Err(message) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({"ok":false,"message":message})),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct CodexResetCreditReviewRequest {
+    account_key: String,
+    action_id: String,
+}
+
+/// Record that an administrator inspected an ambiguous prior reset. This
+/// only releases the account gate; it never sends an upstream consume request.
+async fn admin_codex_reset_credit_review_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<CodexResetCreditReviewRequest>,
+) -> Response {
+    if let Some(response) = require_admin_session_json(&state, &headers) {
+        return response;
+    }
+    if let Err(message) =
+        codex_reset_credit::validate_automation_account_key(&state, &request.account_key)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok": false, "message": message})),
+        )
+            .into_response();
+    }
+    match codex_reset_credit::acknowledge_manual_review(state.cfg.as_ref(), &request.account_key, &request.action_id) {
+        Ok(()) => Json(serde_json::json!({"ok": true, "message": "Review recorded. No reset credit was used."})).into_response(),
+        Err(message) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"ok": false, "message": message}))).into_response(),
+    }
+}
+
+/// Read or update the durable, per-account policy for expiry-driven Claude
+/// reset-credit redemption. This is an administrator-only surface.
 async fn admin_claude_reset_credit_automation_route(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -12916,9 +13039,13 @@ async fn dashboard_snapshot_route(State(state): State<AppState>, headers: Header
     );
 
     let quota = |provider: &str| {
-        provider_quota_summary::with_summaries(serde_json::json!({
-            "accounts": quota_snapshot(&state, provider)
-        }))
+        let accounts = quota_snapshot(&state, provider);
+        let accounts = if provider == "codex" {
+            codex_quota_with_reset_actions(&state, accounts)
+        } else {
+            accounts
+        };
+        provider_quota_summary::with_summaries(serde_json::json!({ "accounts": accounts }))
     };
     axum::Json(serde_json::json!({
         "generated_at": now_rfc3339(),
@@ -13943,8 +14070,38 @@ async fn quota_json_route(State(state): State<AppState>, headers: HeaderMap) -> 
     if let Some(response) = require_admin_session_json(&state, &headers) {
         return response;
     }
-    let accounts = quota_snapshot(&state, "codex");
+    let accounts = codex_quota_with_reset_actions(&state, quota_snapshot(&state, "codex"));
     quota_accounts_json_response(&state, "codex", "Codex", accounts)
+}
+
+fn codex_quota_with_reset_actions(
+    state: &AppState,
+    mut accounts: Vec<serde_json::Value>,
+) -> Vec<serde_json::Value> {
+    for account in &mut accounts {
+        let Some(account_id) = account
+            .get("account_id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())
+        else {
+            continue;
+        };
+        let account_key = format!("codex:account_id:{account_id}");
+        match codex_reset_credit::blocking_action_for_account(state.cfg.as_ref(), &account_key) {
+            Ok(Some(action)) => {
+                account["reset_credit_blocking_action"] = serde_json::json!({
+                    "id": action.id, "state": action.state, "trigger": action.trigger,
+                    "credit_id": action.credit_id, "updated_at": action.updated_at
+                });
+            }
+            Ok(None) => {}
+            Err(error) => {
+                warn!(%error, "failed to inspect Codex reset-credit account gate");
+                account["reset_credit_action_unavailable"] = serde_json::json!(true);
+            }
+        }
+    }
+    accounts
 }
 
 async fn codex_rate_limit_reset_consume_route(
@@ -13955,7 +14112,12 @@ async fn codex_rate_limit_reset_consume_route(
     if let Some(response) = require_admin_session_json(&state, &headers) {
         return response;
     }
-    match codex_reset_credit::consume_manually(&state, form).await {
+    let file_name = form.file_name.clone();
+    let result = codex_reset_credit::consume_manually(&state, form).await;
+    // A refused selection or an ambiguous submission can both mean that a
+    // previously cached credit list changed. Refresh on every outcome.
+    refresh_quota_snapshots_now(&state, Some("cod"), file_name.as_deref()).await;
+    match result {
         Ok(value) => axum::Json(value).into_response(),
         Err(err) => axum::Json(serde_json::json!({
             "ok": false,

@@ -1,10 +1,8 @@
 //! Minimal, local-only Codex App Server client for reset-credit automation.
 //!
-//! Reset-credit consumption is a ChatGPT-account operation. The documented
-//! interface is Codex App Server's JSON-RPC account API, not an undocumented
-//! direct HTTP backend. App Server is currently experimental/unsupported for
-//! production workloads, so this adapter is disabled unless an administrator
-//! explicitly configures a trusted executable and per-account managed profiles.
+//! Reset-credit consumption uses Codex App Server's JSON-RPC account API.
+//! Administrators explicitly opt in to the integration and choose either
+//! managed profiles or App Server's experimental external-token login.
 
 use serde_json::{json, Value};
 use std::{
@@ -56,7 +54,7 @@ pub(crate) fn validate_config(cfg: &crate::Config) -> Result<(), String> {
     }
     let _ = configured_command(cfg)?;
     let _ = configured_profile_root(cfg)?;
-    if settings.profiles.is_empty() {
+    if !settings.use_gateway_tokens && settings.profiles.is_empty() {
         return Err(
             "configure at least one managed Codex App Server profile before enabling reset-credit automation"
                 .to_string(),
@@ -74,7 +72,34 @@ pub(crate) fn validate_config_for_account(
     cfg: &crate::Config,
     account_key: &str,
 ) -> Result<(), String> {
-    let _ = configured_profile(cfg, account_key)?;
+    if cfg.codex_reset_credit_app_server.use_gateway_tokens {
+        validate_config(cfg)?;
+        let _ = normalized_account_key(account_key)?;
+    } else {
+        let _ = configured_profile(cfg, account_key)?;
+    }
+    Ok(())
+}
+
+/// The selected access token must identify the same stable account as the
+/// gateway entry. The upstream verifies the token signature; this local check
+/// prevents accidentally binding a credential to a different account.
+pub(crate) fn validate_gateway_token(
+    cfg: &crate::Config,
+    account_key: &str,
+    token: &super::tokens::UpstreamToken,
+) -> Result<(), String> {
+    if !cfg.codex_reset_credit_app_server.use_gateway_tokens {
+        return Ok(());
+    }
+    let expected = normalized_account_key(account_key)?
+        .strip_prefix("codex:account_id:")
+        .ok_or_else(|| "Codex reset credits require a stable account ID".to_string())?;
+    if token.account_id.as_deref() != Some(expected)
+        || super::auth::parse_jwt_account_id(&token.token).as_deref() != Some(expected)
+    {
+        return Err("the Codex access token does not match this account; reconnect the account before resetting its limit".to_string());
+    }
     Ok(())
 }
 
@@ -84,8 +109,9 @@ pub(crate) fn validate_config_for_account(
 pub(crate) async fn read_rate_limits(
     cfg: &crate::Config,
     account_key: &str,
+    token: Option<&super::tokens::UpstreamToken>,
 ) -> Result<Value, String> {
-    let mut session = AppServerSession::launch(cfg, account_key).await?;
+    let mut session = AppServerSession::launch(cfg, account_key, token).await?;
     let result = session.request("account/rateLimits/read", None).await;
     session.shutdown().await;
     result
@@ -97,6 +123,7 @@ pub(crate) async fn read_rate_limits(
 pub(crate) async fn consume_rate_limit_reset_credit(
     cfg: &crate::Config,
     account_key: &str,
+    token: Option<&super::tokens::UpstreamToken>,
     credit_id: &str,
     idempotency_key: &str,
 ) -> Result<String, String> {
@@ -117,7 +144,7 @@ pub(crate) async fn consume_rate_limit_reset_credit(
                 .to_string(),
         );
     }
-    let mut session = AppServerSession::launch(cfg, account_key).await?;
+    let mut session = AppServerSession::launch(cfg, account_key, token).await?;
     let result = session
         .request(
             "account/rateLimitResetCredit/consume",
@@ -691,16 +718,62 @@ fn ensure_trusted_ancestors(path: &Path, description: &str) -> Result<(), String
     Ok(())
 }
 
+/// A distinct private home prevents externally managed account sessions from
+/// sharing a Codex auth store, configuration, or SQLite database.
+struct TemporarySessionDirectory(PathBuf);
+
+impl TemporarySessionDirectory {
+    fn create(root: &Path) -> Result<Self, String> {
+        let path = root.join(format!("session-{}", uuid::Uuid::new_v4()));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(&path)
+            .map_err(|_| "failed to create a private Codex App Server session".to_string())?;
+        let directory = Self(path);
+        ensure_private_existing_directory(&directory.0, "Codex App Server session")?;
+        Ok(directory)
+    }
+}
+
+impl Drop for TemporarySessionDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 struct AppServerSession {
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     next_id: u64,
+    temporary_home: Option<TemporarySessionDirectory>,
 }
 
 impl AppServerSession {
-    async fn launch(cfg: &crate::Config, account_key: &str) -> Result<Self, String> {
-        let (profile, home) = configured_profile(cfg, account_key)?;
+    async fn launch(
+        cfg: &crate::Config,
+        account_key: &str,
+        token: Option<&super::tokens::UpstreamToken>,
+    ) -> Result<Self, String> {
+        let external = cfg.codex_reset_credit_app_server.use_gateway_tokens;
+        let (expected_email, home, temporary_home) = if external {
+            validate_config_for_account(cfg, account_key)?;
+            let token = token.ok_or_else(|| {
+                "the selected Codex account has no gateway credential".to_string()
+            })?;
+            validate_gateway_token(cfg, account_key, token)?;
+            let root = configured_profile_root(cfg)?;
+            let directory = TemporarySessionDirectory::create(&root)?;
+            (None, directory.0.clone(), Some(directory))
+        } else {
+            let (profile, home) = configured_profile(cfg, account_key)?;
+            (profile.expected_email.clone(), home, None)
+        };
         let command = configured_command(cfg)?;
         let mut child = Command::new(&command.path)
             .arg("app-server")
@@ -738,6 +811,7 @@ impl AppServerSession {
             stdin,
             stdout: BufReader::new(stdout),
             next_id: 1,
+            temporary_home,
         };
         let initialized = session
             .request(
@@ -748,6 +822,7 @@ impl AppServerSession {
                         "title": "IO Gateway reset-credit automation",
                         "version": env!("CARGO_PKG_VERSION"),
                     },
+                    "capabilities": { "experimentalApi": external },
                 })),
             )
             .await;
@@ -759,6 +834,24 @@ impl AppServerSession {
             session.shutdown().await;
             return Err(error);
         }
+        if external {
+            let token = token.expect("external token was validated before launch");
+            let login = session
+                .request(
+                    "account/login/start",
+                    Some(json!({
+                        "type": "chatgptAuthTokens",
+                        "accessToken": token.token,
+                        "chatgptAccountId": token.account_id,
+                    })),
+                )
+                .await;
+            if !matches!(login, Ok(ref result) if result.get("type").and_then(Value::as_str) == Some("chatgptAuthTokens"))
+            {
+                session.shutdown().await;
+                return Err("Codex App Server could not authenticate the selected account; reconnect it and try again".to_string());
+            }
+        }
         let account = session
             .request("account/read", Some(json!({ "refreshToken": false })))
             .await;
@@ -766,12 +859,14 @@ impl AppServerSession {
             Ok(account) => account,
             Err(error) => {
                 session.shutdown().await;
-                return Err(error);
+                return Err(if external {
+                    "Codex App Server could not verify the account; check its connection and reconnect it if its token expired".to_string()
+                } else {
+                    error
+                });
             }
         };
-        if let Err(error) =
-            verify_managed_profile_account(&account, profile.expected_email.as_deref())
-        {
+        if let Err(error) = verify_managed_profile_account(&account, expected_email.as_deref()) {
             session.shutdown().await;
             return Err(error);
         }
@@ -897,6 +992,7 @@ impl AppServerSession {
             stdin,
             stdout: _,
             next_id: _,
+            temporary_home,
         } = self;
         drop(stdin);
         match timeout(APP_SERVER_SHUTDOWN_TIMEOUT, child.wait()).await {
@@ -906,6 +1002,7 @@ impl AppServerSession {
                 let _ = child.wait().await;
             }
         }
+        drop(temporary_home);
     }
 }
 
@@ -999,6 +1096,44 @@ mod tests {
         assert!(validate_config(&cfg).is_ok());
         assert!(validate_config_for_account(&cfg, "codex:account_id:selected-account").is_ok());
         assert!(validate_config_for_account(&cfg, "codex:account_id:other-account").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_tokens_require_the_same_account_and_private_session_cleanup() {
+        use base64::Engine;
+        let fixture = PrivateProfileFixture::new();
+        let mut cfg = fixture.config(Vec::new());
+        cfg.codex_reset_credit_app_server.use_gateway_tokens = true;
+        let account_key = "codex:account_id:account-a";
+        assert!(validate_config_for_account(&cfg, account_key).is_ok());
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&json!({"https://api.openai.com/auth": {
+                "chatgpt_account_id": "account-a"
+            }}))
+            .unwrap(),
+        );
+        let mut token = super::super::tokens::UpstreamToken {
+            token: format!("header.{payload}.signature"),
+            account_id: Some("account-a".to_string()),
+            label: "test".to_string(),
+            file_name: None,
+            enabled: true,
+            expired_at: None,
+        };
+        assert!(validate_gateway_token(&cfg, account_key, &token).is_ok());
+        token.account_id = Some("account-b".to_string());
+        assert!(validate_gateway_token(&cfg, account_key, &token).is_err());
+        token.account_id = Some("account-a".to_string());
+        token.token = "not-a-jwt".to_string();
+        assert!(validate_gateway_token(&cfg, account_key, &token).is_err());
+
+        let session = TemporarySessionDirectory::create(&fixture.root).unwrap();
+        let path = session.0.clone();
+        ensure_private_existing_directory(&path, "test session").unwrap();
+        std::fs::write(path.join("temporary-state"), b"fixture").unwrap();
+        drop(session);
+        assert!(!path.exists());
     }
 
     #[cfg(unix)]
@@ -1111,6 +1246,7 @@ mod tests {
         let error = consume_rate_limit_reset_credit(
             &cfg,
             "codex:account_id:unused",
+            None,
             " credit-id",
             "idempotency-key",
         )
@@ -1120,6 +1256,7 @@ mod tests {
         let error = consume_rate_limit_reset_credit(
             &cfg,
             "codex:account_id:unused",
+            None,
             "credit-id",
             "idempotency-key ",
         )

@@ -11,10 +11,14 @@ use std::time::Duration;
 
 const CHATGPT_BACKEND_API_BASE: &str = "https://chatgpt.com/backend-api";
 const CODEX_USER_AGENT: &str = "codex_cli_rs/0.76.0 (Debian 13.0.0; x86_64) WindowsTerminal";
+// Reset credits can change immediately after a redemption, even when an
+// exhausted usage window is intentionally cached for an hour.
+const RESET_CREDIT_REFRESH_SECONDS: u64 = 60;
 
 #[derive(Clone)]
 pub struct QuotaCacheEntry {
     pub fetched_at: std::time::Instant,
+    pub reset_credits_fetched_at: std::time::Instant,
     pub summary: QuotaSummary,
     pub error: Option<String>,
 }
@@ -177,8 +181,30 @@ pub async fn get_quota_summaries(state: &crate::AppState) -> Vec<serde_json::Val
             let cache = state.quota_cache.lock().unwrap();
             cache.get(idx).cloned().flatten()
         };
-        let entry = if let Some(c) = cached {
+        let entry = if let Some(mut c) = cached {
             if crate::quota_cache_entry_is_fresh(now, c.fetched_at, &c.summary) {
+                if now.saturating_duration_since(c.reset_credits_fetched_at)
+                    >= Duration::from_secs(RESET_CREDIT_REFRESH_SECONDS)
+                {
+                    // Do not display a stale, potentially spent credit when
+                    // the independent read fails. The manual coordinator also
+                    // revalidates through App Server before any consume.
+                    let previous_credit_fetch = c.reset_credits_fetched_at;
+                    c.summary.rate_limit_reset_credits =
+                        fetch_rate_limit_reset_credits(state, token).await.ok();
+                    c.reset_credits_fetched_at = std::time::Instant::now();
+                    let mut cache = state.quota_cache.lock().unwrap();
+                    if let Some(current) = cache.get_mut(idx) {
+                        // A manual refresh can invalidate the entry during
+                        // this request. Never put an older response back.
+                        if current.as_ref().is_some_and(|current| {
+                            current.fetched_at == c.fetched_at
+                                && current.reset_credits_fetched_at == previous_credit_fetch
+                        }) {
+                            *current = Some(c.clone());
+                        }
+                    }
+                }
                 c
             } else {
                 let fetched = fetch_codex_quota(state, token).await;
@@ -232,6 +258,7 @@ async fn fetch_codex_quota(
         Err(error) => {
             return QuotaCacheEntry {
                 fetched_at: std::time::Instant::now(),
+                reset_credits_fetched_at: std::time::Instant::now(),
                 summary: QuotaSummary::default(),
                 error: Some(error),
             }
@@ -283,6 +310,7 @@ async fn fetch_codex_quota(
     };
     QuotaCacheEntry {
         fetched_at: std::time::Instant::now(),
+        reset_credits_fetched_at: std::time::Instant::now(),
         summary,
         error: None,
     }
@@ -326,7 +354,9 @@ pub(crate) async fn fresh_rate_limit_reset_state(
     // Do not use the dashboard's legacy direct-HTTP quota cache to make a
     // spending decision: it can be stale and is not the supported contract
     // for `account/rateLimitResetCredit/consume`.
-    let rate_limits = super::app_server::read_rate_limits(state.cfg.as_ref(), account_key).await?;
+    let token = crate::codex_reset_credit::resolve_automation_token(state, account_key)?;
+    let rate_limits =
+        super::app_server::read_rate_limits(state.cfg.as_ref(), account_key, Some(&token)).await?;
     let credits_value = rate_limits.get("rateLimitResetCredits").ok_or_else(|| {
         "Codex App Server did not provide reset-credit details; refusing to select a credit"
             .to_string()
@@ -391,9 +421,11 @@ pub(crate) async fn consume_rate_limit_reset_credit_with_token(
     credit_id: &str,
     idempotency_key: &str,
 ) -> Result<ConsumeRateLimitResetResult, String> {
+    let token = crate::codex_reset_credit::resolve_automation_token(state, account_key)?;
     let outcome = super::app_server::consume_rate_limit_reset_credit(
         state.cfg.as_ref(),
         account_key,
+        Some(&token),
         credit_id,
         idempotency_key,
     )

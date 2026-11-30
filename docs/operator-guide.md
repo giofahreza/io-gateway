@@ -294,43 +294,28 @@ not the process working directory.
 
 ### Codex reset-credit App Server
 
-Codex App Server is experimental and unsupported for production workloads. The
-gateway will not redeem a reset credit through a direct HTTP fallback. To enable
-this optional integration, configure an absolute trusted Codex executable and
-one pre-created private managed-login profile for every stable Codex account:
+The gateway will not redeem a reset credit through a direct HTTP fallback. To
+enable this optional integration using existing gateway accounts, configure an
+absolute trusted Codex executable and an existing private session directory.
+The external-token login is an experimental Codex App Server API:
 
 ```json
 {
   "codex_reset_credit_app_server": {
     "experimental_opt_in": true,
+    "use_gateway_tokens": true,
     "command": "/usr/local/bin/codex",
-    "profile_root": "/var/lib/io-gateway/codex-app-server-profiles",
-    "profiles": [
-      {
-        "account_key": "codex:account_id:org_123",
-        "profile": "org_123",
-        "expected_email": "ops@example.com"
-      }
-    ]
+    "profile_root": "/var/lib/io-gateway/codex-reset-sessions"
   }
 }
 ```
 
-The gateway invokes only `codex app-server --stdio -c
-cli_auth_credentials_store="file"`, with a scrubbed environment whose `HOME`,
-`CODEX_HOME`, and `CODEX_SQLITE_HOME` point to the mapped profile. It never
-sends its stored gateway bearer credential to the child. The command, profile
-root, and each profile must be existing absolute non-symlink paths; profiles use
-simple names only and must be private (`0700` or stricter on Unix). Each profile
-also needs its own private regular `auth.json`; a profile `config.toml` may not
-set `sqlite_home` and may select only the `file` credential store. Each
-`account_key` and profile directory is unique. The account must already be
-logged in through Codex's managed ChatGPT authentication, not an API key or
-externally supplied tokens. Every enabled profile binding must provide
-`expected_email`, and it must match the email returned by App Server's
-`account/read` check. That check confirms the managed profile's ChatGPT email;
-it does not prove the upstream stable account ID, which is established by the
-`account_key` mapping.
+The gateway runs `codex app-server` in a private temporary home and supplies
+only the selected account's access token over standard input. It never copies
+the refresh token to the child. Reconnect an account if its gateway token has
+expired. Enabling this integration does not enable automatic policies or spend
+reset credits. The [reset-credit guide](codex-reset-credit-automation.md)
+describes the alternative managed-profile setup and a read-only readiness check.
 
 ### Environment variable overrides
 

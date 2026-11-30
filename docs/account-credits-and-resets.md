@@ -62,8 +62,8 @@ Submitted requests are never retried automatically, and uncertain requests block
 ledger on persistent local storage and include it in operational backups using
 SQLite's backup API; do not copy only a live database file without its WAL.
 
-Codex redemption continues to require its existing managed local App Server
-profile. See [Codex reset-credit automation](codex-reset-credit-automation.md)
+Codex redemption requires a configured local App Server using either the
+existing gateway account or a managed profile. See [Codex reset-credit automation](codex-reset-credit-automation.md)
 for its separate prerequisites and opt-in scheduling.
 
 ## Opt-in Claude automatic scheduling

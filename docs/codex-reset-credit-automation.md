@@ -36,13 +36,34 @@ short-lived `codex app-server --stdio` child for
 `account/rateLimits/read` and `account/rateLimitResetCredit/consume`.
 `upstream_base` does not configure or authorize these reset-credit operations.
 
-Codex App Server is experimental and unsupported for production workloads.
-IO Gateway therefore requires an explicit opt-in and never falls back to an
-undocumented direct backend call when the App Server configuration is missing
-or invalid.
+IO Gateway requires an explicit App Server opt-in and never falls back to an
+undocumented direct backend call when configuration is missing or invalid. Its
+external-token login uses an experimental Codex App Server API.
 
-Configure a trusted local executable and one managed profile for each stable
-gateway account that may redeem a credit:
+To use the existing gateway account without another login, install a trusted
+Codex executable and create a private session directory owned by the gateway
+user. Configure:
+
+```json
+{
+  "codex_reset_credit_app_server": {
+    "experimental_opt_in": true,
+    "use_gateway_tokens": true,
+    "command": "/usr/local/bin/codex",
+    "profile_root": "/var/lib/io-gateway/codex-reset-sessions"
+  }
+}
+```
+
+The gateway checks that the selected account ID matches the account claim in
+its access token, then sends that token over the local App Server's standard
+input. Each operation uses a fresh private temporary home, removed afterwards.
+No refresh token is copied to the child, and no reset is performed by enabling
+this integration. An expired gateway credential must be reconnected; the child
+does not refresh gateway tokens. Automatic policies remain individually opt-in.
+
+Alternatively, omit `use_gateway_tokens` and configure one independently
+managed Codex profile for each stable gateway account:
 
 ```json
 {
@@ -87,17 +108,18 @@ gateway account that may redeem a credit:
   These checks keep the managed profile from escaping to a shared credential or
   SQLite store.
 
-The child receives a scrubbed environment with `HOME`, `CODEX_HOME`, and
-`CODEX_SQLITE_HOME` pointed at that one profile. IO Gateway does not pass the
-gateway's stored Codex bearer credential to App Server.
+In managed-profile mode, the child receives a scrubbed environment with `HOME`,
+`CODEX_HOME`, and `CODEX_SQLITE_HOME` pointed at that profile; the gateway's
+bearer credential is not passed to it. External-token mode uses the same
+isolation with a fresh temporary home for each operation.
 
 ## Prerequisites and account identity
 
 - Configure dashboard authentication before exposing the administrative
   endpoints.
 - Add a Codex (ChatGPT) credential and keep it enabled.
-- Complete the App Server configuration and managed ChatGPT profile setup
-  above. Without it, neither automatic nor manual redemption is enabled.
+- Complete one of the App Server setups above. Without it, neither automatic
+  nor manual redemption is enabled.
 - Enable automation only for a stable account key in the form
   `codex:account_id:<id>`.
 
@@ -108,8 +130,7 @@ different account after a reload. If duplicate enabled credentials have the
 same account ID, resolve the duplicate before enabling automation.
 
 Manual redemption uses the same coordinator and also requires an account that
-can be resolved to this stable identity and a matching managed App Server
-profile.
+can be resolved to this stable identity and a matching App Server account.
 
 ## Default policy
 
@@ -227,10 +248,23 @@ credit ID with the same idempotency key. If post-consume verification cannot
 prove that the limit cleared, it moves to `manual_review`; it never
 automatically chooses a second credit.
 
+## Read-only readiness check
+
+An administrator can check the real account and reset-credit details without
+creating an action or consuming a reset. URL-encode the stable account key:
+
+```bash
+curl -G 'http://127.0.0.1:8319/admin/codex/reset-credit-readiness' \
+  --data-urlencode 'account_key=codex:account_id:org_123' -b "$ADMIN_COOKIE"
+```
+
+The response reports whether credit details are available, the available count,
+and whether a Codex rate limit is reached. It never redeems a credit.
+
 ## Manual redemption
 
 Manual and automatic redemption share the same SQLite action ledger and the
-same managed App Server profile binding. Select an exact credit shown by the
+same selected App Server authentication mode. Select an exact credit shown by the
 account's reset-credit data:
 
 ```bash
@@ -247,11 +281,11 @@ available credit, and do not reuse or supply a client idempotency key. Manual
 redemption may use a selected detailed credit without an upstream expiry, but
 automatic redemption always requires a known, future expiry.
 
-The dashboard quota view is informational and can be stale. Before the manual
-endpoint consumes anything, it re-reads the selected credit and rate-limit
-state through the mapped App Server profile. It refuses a missing, changed, or
-ineligible App Server credit rather than treating a cached dashboard row as
-authorization to spend.
+The dashboard refreshes the reset-credit balance independently from the longer
+cache used for an exhausted usage window. Before the manual endpoint consumes
+anything, it re-reads the selected credit and rate-limit state through the
+selected App Server account. If the credit disappeared since the last refresh,
+the request is refused and the dashboard refreshes the account balance.
 
 A manual response can be immediately `verified`, `deferred`, `submitted`,
 `no_credit`, `manual_review`, or `expired`. `submitted` means the result needs
@@ -265,7 +299,13 @@ direct-HTTP action that was already `submitted` is changed to `manual_review`:
 its old idempotency key is never replayed through a different App Server
 transport. A legacy `pending` or `deferred` action never recorded a POST, so it
 is retained and revalidated through App Server before any future redemption.
-Review `manual_review` actions rather than creating a second automatic spend.
+The account card displays an unresolved `manual_review` action. Check the
+ChatGPT account's reset history and current balance, then use **Mark reviewed**
+when you are ready to allow further resets. This records the review without
+claiming the ambiguous reset succeeded or failed and without consuming a credit.
+It releases the account gate, so any enabled automatic policy can resume its
+normal eligibility checks. A `submitted` action must first finish reconciliation
+and cannot be acknowledged as reviewed.
 
 ## Durability, backup, and deployment
 
@@ -292,8 +332,8 @@ enabling automatic redemption.
 
 - Review action state after enabling a policy and after an upstream limit is
   reached. `verified` is the only confirmed successful redemption.
-- Treat `manual_review` as an operator task. Inspect the upstream account and
-  do not create a second action merely to “try again.”
+- Treat `manual_review` as an operator task. Inspect the upstream account before
+  acknowledging the review and allowing another reset.
 - If an account no longer appears as eligible, check whether its credential was
   disabled, removed, or duplicated under the same stable account ID.
 - Keep the policy disabled unless preserving expiring earned credits is an

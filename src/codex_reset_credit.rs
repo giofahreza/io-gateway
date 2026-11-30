@@ -213,6 +213,7 @@ enum ResetCreditAttemptOutcome {
     Expired,
     RetryScheduled,
     DeferredPolicyDisabled,
+    ReviewAcknowledged,
 }
 
 impl ResetCreditAttemptOutcome {
@@ -229,6 +230,7 @@ impl ResetCreditAttemptOutcome {
             Self::Expired => "expired",
             Self::RetryScheduled => "retry_scheduled",
             Self::DeferredPolicyDisabled => "deferred_policy_disabled",
+            Self::ReviewAcknowledged => "review_acknowledged",
         }
     }
 }
@@ -957,6 +959,68 @@ pub(crate) fn list_actions(cfg: &crate::Config) -> Result<Vec<CodexResetCreditAc
     Ok(actions)
 }
 
+/// The same durable account gate used when registering or claiming an action.
+/// Expose it to the dashboard so a previous ambiguous result is not hidden.
+pub(crate) fn blocking_action_for_account(
+    cfg: &crate::Config,
+    account_key: &str,
+) -> Result<Option<CodexResetCreditAction>, String> {
+    let account_key = normalized_identifier(account_key, "Codex account key")?;
+    let connection = crate::api_key_policy_store::open_connection_at_path(
+        &crate::api_key_policy_store::policy_db_path(cfg),
+    )?;
+    select_blocking_action_for_account_except(&connection, &account_key, None, Utc::now())
+}
+
+/// Record an administrator's review without asserting that an ambiguous
+/// redemption succeeded or failed. The action and its original outcome remain
+/// intact; only a reviewed manual-review action is released from the gate.
+pub(crate) fn acknowledge_manual_review(
+    cfg: &crate::Config,
+    account_key: &str,
+    action_id: &str,
+) -> Result<(), String> {
+    acknowledge_manual_review_at_path(
+        &crate::api_key_policy_store::policy_db_path(cfg),
+        account_key,
+        action_id,
+        Utc::now(),
+    )
+}
+
+fn acknowledge_manual_review_at_path(
+    path: &Path,
+    account_key: &str,
+    action_id: &str,
+    now: DateTime<Utc>,
+) -> Result<(), String> {
+    let account_key = normalized_identifier(account_key, "Codex account key")?;
+    let action_id = normalized_identifier(action_id, "reset-credit action ID")?;
+    let mut connection = crate::api_key_policy_store::open_connection_at_path(path)?;
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(sql)?;
+    let action = select_action(&transaction, &action_id)?
+        .ok_or_else(|| "the reset-credit action was not found".to_string())?;
+    if action.account_key != account_key || action.state != ResetCreditActionState::ManualReview {
+        return Err("only a manual-review action for this account can be acknowledged".to_string());
+    }
+    let already_acknowledged: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM codex_reset_credit_attempts WHERE action_id=?1 AND outcome='review_acknowledged')",
+        [&action_id],
+        |row| row.get(0),
+    ).map_err(sql)?;
+    if !already_acknowledged {
+        append_attempt(
+            &transaction,
+            &action_id,
+            now,
+            ResetCreditAttemptOutcome::ReviewAcknowledged,
+        )?;
+    }
+    transaction.commit().map_err(sql)
+}
+
 fn action_at_path(path: &Path, action_id: &str) -> Result<Option<CodexResetCreditAction>, String> {
     let action_id = normalized_identifier(action_id, "reset-credit action ID")?;
     let connection = crate::api_key_policy_store::open_connection_at_path(path)?;
@@ -1324,9 +1388,9 @@ impl ResetCreditUpstream for LiveResetCreditUpstream<'_> {
         account_key: &'a str,
     ) -> BoxFuture<'a, Result<crate::target::codex::quota::FreshRateLimitResetState, String>> {
         Box::pin(async move {
-            // Keep the gateway credential identity check separate from the
-            // App Server profile. The latter owns managed ChatGPT refresh
-            // state; no raw gateway bearer token is passed to the child.
+            // Re-resolve the selected identity for every fresh App Server read.
+            // Managed profiles own their refresh state; external-token mode
+            // instead supplies the current gateway access token over stdio.
             let _ = resolve_automation_token(self.state, account_key)?;
             crate::target::codex::quota::fresh_rate_limit_reset_state(self.state, account_key).await
         })
@@ -1387,8 +1451,13 @@ pub(crate) fn validate_automation_account_key(
     state: &crate::AppState,
     account_key: &str,
 ) -> Result<(), String> {
-    resolve_automation_token(state, account_key)?;
+    let token = resolve_automation_token(state, account_key)?;
     crate::target::codex::app_server::validate_config_for_account(state.cfg.as_ref(), account_key)?;
+    crate::target::codex::app_server::validate_gateway_token(
+        state.cfg.as_ref(),
+        account_key,
+        &token,
+    )?;
     Ok(())
 }
 
@@ -1414,7 +1483,7 @@ fn normalized_automation_account_key(account_key: &str) -> Result<String, String
     Ok(account_key)
 }
 
-fn resolve_automation_token(
+pub(crate) fn resolve_automation_token(
     state: &crate::AppState,
     account_key: &str,
 ) -> Result<crate::target::codex::tokens::UpstreamToken, String> {
@@ -2330,7 +2399,7 @@ fn select_manual_candidate(
     let credit_id = opaque_identifier(credit_id, "reset-credit ID")?;
     if fresh.available_credit_count == 0 {
         return Err(
-            "the selected reset credit is not currently available for Codex limits".to_string(),
+            "No Codex reset credits are currently available. The credit list has changed; refresh the account and check its reset history.".to_string(),
         );
     }
     let credits = fresh.credits.as_ref().ok_or_else(|| {
@@ -2342,7 +2411,7 @@ fn select_manual_candidate(
         .find(|credit| credit.id == credit_id)
         .filter(|credit| credit_is_available_codex_reset(credit))
         .ok_or_else(|| {
-            "the selected reset credit is not currently available for Codex limits".to_string()
+            "The selected reset credit is no longer available for Codex limits. The credit list has changed; refresh the account and check its reset history.".to_string()
         })?;
     let expires_at = match credit.expires_at.as_deref() {
         Some(value) => parse_upstream_timestamp(value).ok_or_else(|| {
@@ -2593,6 +2662,11 @@ fn select_account_gate_action(
              FROM codex_reset_credit_actions
              WHERE account_key=?1
                AND state IN ('pending','deferred','submitted','manual_review')
+               AND NOT (state='manual_review' AND EXISTS (
+                    SELECT 1 FROM codex_reset_credit_attempts AS review
+                    WHERE review.action_id=codex_reset_credit_actions.id
+                      AND review.outcome='review_acknowledged'
+               ))
                -- An expiry-less manual click can be skipped only while an
                -- automatic policy is selecting a fresh expiring credit. It
                -- is otherwise an account-wide gate.
@@ -4162,6 +4236,98 @@ mod tests {
         .unwrap();
         assert_eq!(blocked.id, action.id);
         assert_eq!(blocked.state, ResetCreditActionState::ManualReview);
+    }
+
+    #[test]
+    fn manual_review_acknowledgement_preserves_history_and_releases_only_the_reviewed_gate() {
+        let storage = storage();
+        let now = at("2026-09-21T00:00:00Z");
+        let account = "codex:account_id:account-one";
+        let action = register_action_at_path(
+            &storage.path,
+            &automatic_candidate(account, "prior-credit", now + ChronoDuration::minutes(45)),
+            now,
+        )
+        .unwrap();
+        assert!(
+            acknowledge_manual_review_at_path(&storage.path, account, &action.id, now).is_err()
+        );
+        assert!(matches!(
+            claim_action_at_path(&storage.path, &action.id, "worker", now, false).unwrap(),
+            ResetCreditActionClaim::Acquired(_)
+        ));
+        mark_action_manual_review_at_path(&storage.path, &action.id, "worker", now).unwrap();
+        assert!(acknowledge_manual_review_at_path(
+            &storage.path,
+            "codex:account_id:other",
+            &action.id,
+            now
+        )
+        .is_err());
+        let new_credit = automatic_candidate(
+            account,
+            "remaining-credit",
+            now + ChronoDuration::minutes(30),
+        );
+        assert_eq!(
+            register_action_at_path(&storage.path, &new_credit, now)
+                .unwrap()
+                .id,
+            action.id
+        );
+
+        acknowledge_manual_review_at_path(&storage.path, account, &action.id, now).unwrap();
+        acknowledge_manual_review_at_path(&storage.path, account, &action.id, now).unwrap();
+        let original = action_at_path(&storage.path, &action.id).unwrap().unwrap();
+        assert_eq!(original.state, ResetCreditActionState::ManualReview);
+        assert_eq!(
+            original.last_outcome.as_deref(),
+            Some("verification_failed")
+        );
+        let connection =
+            crate::api_key_policy_store::open_connection_at_path(&storage.path).unwrap();
+        let acknowledgements: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM codex_reset_credit_attempts WHERE action_id=?1 AND outcome='review_acknowledged'",
+            [&action.id], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(acknowledgements, 1);
+        let next = register_action_at_path(&storage.path, &new_credit, now).unwrap();
+        assert_ne!(next.id, action.id);
+        assert_eq!(next.state, ResetCreditActionState::Pending);
+        let blocked = register_action_at_path(
+            &storage.path,
+            &automatic_candidate(account, "third-credit", now + ChronoDuration::minutes(40)),
+            now,
+        )
+        .unwrap();
+        assert_eq!(
+            blocked.id, next.id,
+            "acknowledging review must not bypass a new active action"
+        );
+    }
+
+    #[test]
+    fn stale_credit_selection_is_rejected_with_a_refresh_explanation() {
+        let now = at("2026-09-21T00:00:00Z");
+        let account = "codex:account_id:account-one";
+        let mut fresh = fresh_reached_state(
+            "remaining-credit",
+            now + ChronoDuration::minutes(45),
+            Some(1200),
+        );
+        let error =
+            select_manual_candidate(account, "previously-shown-credit", &fresh, now).unwrap_err();
+        assert!(
+            error.contains("no longer available") && error.contains("refresh"),
+            "{error}"
+        );
+        assert!(select_manual_candidate(account, "remaining-credit", &fresh, now).is_ok());
+        fresh.available_credit_count = 0;
+        let error = select_manual_candidate(account, "remaining-credit", &fresh, now).unwrap_err();
+        assert!(
+            error.contains("No Codex reset credits") && error.contains("refresh"),
+            "{error}"
+        );
     }
 
     #[test]
