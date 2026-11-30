@@ -385,6 +385,8 @@ Sessions are persisted to disk and survive server restarts. Session duration is 
 
 Managed API keys can be unrestricted or limited to one or more providers. Each allowed provider can grant access to every account for that provider or only selected accounts. These are provider/account rules, not model or custom-alias allow-lists. For a custom-model request, the gateway evaluates each concrete target against the key's provider and account rules before dispatch or fallback. Existing and legacy keys remain unrestricted until their access is edited.
 
+In dashboard settings, select **Edit** on an API key to change its label and access together. Changing the label preserves the key and its recorded usage.
+
 `max_estimated_input_tokens_per_request` is a per-request guardrail. A request is blocked when its estimated input tokens exceed the strictest matching whole-key, provider, or account cap. It is not a monthly counter and does not cap output tokens or cost. `prompt_token_limit` is accepted as a deprecated input alias during migration. A cap must be a positive integer; omit it for no cap.
 
 `input_token_budget` is the separate, opt-in cumulative control. It is whole-key only and input-token-only: set a positive `limit` with `period` of `lifetime` or `calendar_month`. It does not promise an output-token or monetary-cost budget.

@@ -1059,6 +1059,7 @@ pub(crate) fn update_access(
     store: &mut ApiKeyStore,
     id: &str,
     access: &ApiKeyAccess,
+    label: Option<&str>,
 ) -> Result<bool, String> {
     let access = access.normalized()?;
     let Some(record) = store.keys.iter_mut().find(|record| record.id == id) else {
@@ -1067,10 +1068,14 @@ pub(crate) fn update_access(
     if record.revoked_at.is_some() {
         return Err("Revoked API key access cannot be changed".to_string());
     }
-    if record.access == access {
+    let label = label.map(normalize_label);
+    if record.access == access && label.as_ref().map_or(true, |value| *value == record.label) {
         return Ok(false);
     }
     record.access = access;
+    if let Some(label) = label {
+        record.label = label;
+    }
     Ok(true)
 }
 
@@ -1246,6 +1251,38 @@ mod tests {
 
         assert!(revoke_key(&mut store, &created.key.id, "2026-07-11T00:02:00Z").unwrap());
         assert!(verify_token(&store, &created.plain_text_key).is_none());
+    }
+
+    #[test]
+    fn update_access_can_rename_without_changing_the_credential() {
+        let mut store = ApiKeyStore::default();
+        let created = create_key(
+            &mut store,
+            "Original",
+            &ApiKeyAccess::default(),
+            "2026-01-01T00:00:00Z",
+        )
+        .unwrap();
+        let id = created.key.id;
+        assert!(update_access(
+            &mut store,
+            &id,
+            &ApiKeyAccess::default(),
+            Some("  Renamed  ")
+        )
+        .unwrap());
+        assert_eq!(store.keys[0].label, "Renamed");
+        assert_eq!(
+            verify_token(&store, &created.plain_text_key).as_deref(),
+            Some(id.as_str())
+        );
+        assert!(!update_access(&mut store, &id, &ApiKeyAccess::default(), None).unwrap());
+        assert_eq!(store.keys[0].label, "Renamed");
+        revoke_key(&mut store, &id, "2026-01-01T01:00:00Z").unwrap();
+        assert!(
+            update_access(&mut store, &id, &ApiKeyAccess::default(), Some("Rejected")).is_err()
+        );
+        assert_eq!(store.keys[0].label, "Renamed");
     }
 
     #[test]

@@ -1357,6 +1357,8 @@ struct ApiKeyRevokeRequest {
 struct ApiKeyAccessUpdateRequest {
     id: String,
     access: AdminApiKeyAccess,
+    #[serde(default)]
+    label: Option<String>,
 }
 
 /// Canonicalize account selectors at the administrative boundary while the
@@ -7123,10 +7125,10 @@ async fn dashboard() -> impl IntoResponse {
         var label = document.getElementById('apiKeyLabelInput');
         if (label) {
           label.value = key.label || '';
-          label.disabled = true;
+          label.disabled = false;
         }
-        setText('apiKeyEditorLabel', 'Edit access for ' + (key.label || 'API key'));
-        setText('createApiKeyBtn', 'Save Access');
+        setText('apiKeyEditorLabel', 'Edit ' + (key.label || 'API key'));
+        setText('createApiKeyBtn', 'Save changes');
         var cancel = document.getElementById('cancelApiKeyEditBtn');
         if (cancel) cancel.hidden = false;
         renderApiKeyAccessEditor(key.access);
@@ -7162,7 +7164,7 @@ async fn dashboard() -> impl IntoResponse {
           var keyArg = escapeHtml(jsString(key.id || ''));
           var actions = revoked
             ? '<span class="account-state disabled">Revoked</span>'
-            : '<button type="button" class="mini-btn secondary-button" onclick="editApiKeyAccess(' + keyArg + ')">Edit access</button>'
+            : '<button type="button" class="mini-btn secondary-button" onclick="editApiKeyAccess(' + keyArg + ')">Edit</button>'
               + '<button type="button" class="mini-btn secondary-button" onclick="revokeApiKey(' + keyArg + ')">Revoke</button>';
           return '<div class="api-key-row' + (revoked ? ' is-revoked' : '') + '">'
             + '<div class="api-key-main">'
@@ -7235,12 +7237,12 @@ async fn dashboard() -> impl IntoResponse {
           return;
         }
         var editingId = dashboardState.apiKeyEditingId;
-        setText('apiKeyStatus', editingId ? 'Saving API key access...' : 'Creating API key...');
+        setText('apiKeyStatus', editingId ? 'Saving API key...' : 'Creating API key...');
         const res = await adminFetch(editingId ? '/admin/api-keys/access' : '/admin/api-keys/create', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(editingId
-            ? { id: editingId, access: access }
+            ? { id: editingId, label: label, access: access }
             : { label: label || undefined, access: access })
         });
         if (!res) return;
@@ -7256,7 +7258,7 @@ async fn dashboard() -> impl IntoResponse {
         resetApiKeyEditor();
         renderApiKeys();
         updateApiKeyStatusText(editingId
-          ? 'API key access updated'
+          ? 'API key updated'
           : 'New API key created. Copy it now; it will not be shown again.');
       }
       async function revokeApiKey(id) {
@@ -12323,7 +12325,7 @@ async fn admin_api_keys_access_route(
         }
     };
     let (_, snapshot) = match state.api_key_registry.mutate(state.cfg.as_ref(), |store| {
-        api_keys::update_access(store, payload.id.trim(), &access)
+        api_keys::update_access(store, payload.id.trim(), &access, payload.label.as_deref())
     }) {
         Ok(result) => result,
         Err(ApiKeyRegistryMutationError::Rejected(err)) => {
