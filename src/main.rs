@@ -27380,6 +27380,14 @@ fn codex_provider_model_metadata(
             true,
         ));
         models.push(codex_provider_model(
+            "min:MiniMax-M3.1-Flash",
+            "MiniMax M3.1 Flash",
+            "Fast MiniMax model routed through the configured MiniMax account.",
+            524_288,
+            true,
+            true,
+        ));
+        models.push(codex_provider_model(
             "glm:glm-4.6",
             "GLM 4.6",
             "GLM Coding Plan model routed through the configured Z.AI account.",

@@ -655,34 +655,43 @@ pub(super) fn build_chat_completions_payload(raw: &Value, model: &str) -> Result
 /// Map the Codex SDK's `reasoning: {effort: ...}` field to MiniMax's
 /// `thinking: {type: ...}` field for the chat-completions endpoint.
 ///
-/// * `effort: "none"` — explicit no-thinking → `thinking: {type: "disabled"}`.
+/// * `effort: "none"` — explicit no-thinking → `thinking: {type: "disabled"}`,
+///   except on `MiniMax-M3.1-*`, which always thinks and answers `disabled`
+///   with a 400; there it stays `adaptive`.
 /// * Any other value — adaptive thinking → `thinking: {type: "adaptive"}`.
 /// * `reasoning_effort: "low|medium|high|minimal"` (top-level alias) — same
 ///   translation as above.
-/// * Default for `MiniMax-M3` when the client did not set reasoning —
-///   adaptive thinking, so the model uses its full reasoning depth on
-///   agentic tasks. For M2.x models MiniMax always thinks, so leaving
-///   the field off is fine.
+/// * Default for the `MiniMax-M3*` family when the client did not set
+///   reasoning — adaptive thinking, so the model uses its full reasoning
+///   depth on agentic tasks. For M2.x models MiniMax always thinks, so
+///   leaving the field off is fine.
 fn build_chat_thinking(raw: &Value) -> Option<Value> {
+    let model = raw
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let can_disable = !model.starts_with("minimax-m3.1");
+    let thinking_for = |effort: &str| {
+        if effort == "none" && can_disable {
+            json!({ "type": "disabled" })
+        } else {
+            json!({ "type": "adaptive" })
+        }
+    };
+
     if let Some(reasoning) = raw.get("reasoning") {
         if let Some(obj) = reasoning.as_object() {
             let effort = obj.get("effort").and_then(|v| v.as_str()).unwrap_or("none");
-            return Some(match effort {
-                "none" => json!({ "type": "disabled" }),
-                _ => json!({ "type": "adaptive" }),
-            });
+            return Some(thinking_for(effort));
         }
     }
 
     if let Some(effort) = raw.get("reasoning_effort").and_then(|v| v.as_str()) {
-        return Some(match effort {
-            "none" => json!({ "type": "disabled" }),
-            _ => json!({ "type": "adaptive" }),
-        });
+        return Some(thinking_for(effort));
     }
 
-    let model = raw.get("model").and_then(|v| v.as_str()).unwrap_or("");
-    if model.eq_ignore_ascii_case("MiniMax-M3") {
+    if model.starts_with("minimax-m3") {
         // M3 only enters Adaptive Thinking when the `thinking` field is
         // present. Without it the model produces very short answers and
         // the Codex agent loop sees the model as "stopping before task
@@ -1709,6 +1718,30 @@ mod tests {
         let raw = json!({"model": "MiniMax-M3", "input": "hi"});
         let payload = build_chat_completions_payload(&raw, "MiniMax-M3").unwrap();
         assert_eq!(payload["thinking"]["type"], "adaptive");
+    }
+
+    #[test]
+    fn build_chat_completions_payload_defaults_thinking_for_m3_1_flash() {
+        let raw = json!({"model": "MiniMax-M3.1-Flash", "input": "hi"});
+        let payload = build_chat_completions_payload(&raw, "MiniMax-M3.1-Flash").unwrap();
+        assert_eq!(payload["thinking"]["type"], "adaptive");
+    }
+
+    #[test]
+    fn build_chat_completions_payload_never_disables_thinking_for_m3_1_flash() {
+        // MiniMax answers `thinking: disabled` for this model with a 400.
+        for extra in [
+            json!({"reasoning": {"effort": "none"}}),
+            json!({"reasoning": {"summary": "none"}}),
+            json!({"reasoning_effort": "none"}),
+        ] {
+            let mut raw = json!({"model": "MiniMax-M3.1-Flash", "input": "hi"});
+            raw.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let payload = build_chat_completions_payload(&raw, "MiniMax-M3.1-Flash").unwrap();
+            assert_eq!(payload["thinking"]["type"], "adaptive", "{raw}");
+        }
     }
 
     #[test]
