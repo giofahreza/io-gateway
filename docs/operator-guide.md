@@ -1562,15 +1562,19 @@ The gateway records per-request usage metrics to disk and keeps them in memory a
 
 Per-account stats: requests, errors, input tokens, output tokens, total tokens, cache tokens, reasoning tokens, first seen, last seen, last success, last error.
 
+The dashboard account cards show cumulative usage observed by this gateway. These figures depend on usage reported by each provider and are not a subscription balance; cached input and reasoning tokens may overlap the input and output totals.
+
 Stats survive server restarts (written to `usage-stats.json` under `auth_dir`).
+The gateway prepares compact history indexes before accepting requests. The first
+startup after an upgrade can take longer when the existing history is large.
 
 ### Usage history chart
 
-The dashboard chart shows time-bucketed history for the configured range. The same data is available via API:
+The dashboard chart shows time-bucketed successful requests. Open **Advanced filters** to search recorded providers, accounts, API keys and models. A selected API key limits the provider, account and model choices; a provider limits accounts, and an account limits models. Selecting an account or model also selects its provider. Apply the filters to update both the chart and its summary. Filters match their underlying IDs exactly; date fields use local time and must span no more than 30 days. Selecting a range preset replaces an applied custom date range. The same data is available via API:
 
 ```bash
 # Aggregate history, last 24 hours, 15-minute buckets
-curl 'http://127.0.0.1:8319/usage/history.json?hours=24&bucket_minutes=15' \
+curl 'http://127.0.0.1:8319/usage/context-history.json?hours=24&bucket_minutes=15' \
   -b "$ADMIN_COOKIE"
 
 # Per-model breakdown
@@ -1578,7 +1582,11 @@ curl 'http://127.0.0.1:8319/usage/context-history.json?hours=24&bucket_minutes=1
   -b "$ADMIN_COOKIE"
 
 # Filter by account
-curl 'http://127.0.0.1:8319/usage/context-history.json?hours=24&account=ACCOUNT_KEY' \
+curl 'http://127.0.0.1:8319/usage/context-history.json?hours=24&provider=codex&account_key=ACCOUNT_KEY&api_key_id=KEY_ID&model=MODEL' \
+  -b "$ADMIN_COOKIE"
+
+# Explicit RFC3339 range (both endpoints are inclusive)
+curl 'http://127.0.0.1:8319/usage/context-history.json?start_at=2026-01-01T00%3A00%3A00Z&end_at=2026-01-02T00%3A00%3A00Z' \
   -b "$ADMIN_COOKIE"
 ```
 

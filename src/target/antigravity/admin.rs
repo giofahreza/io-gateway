@@ -42,6 +42,12 @@ pub async fn accounts_json(State(state): State<crate::AppState>) -> impl IntoRes
                 "expired_at": account.access_token_expires_at,
                 "requests": usage.requests,
                 "errors": usage.errors,
+                "prompt_total": usage.prompt_total,
+                "input_tokens": usage.input_tokens,
+                "output_tokens": usage.output_tokens,
+                "total_tokens": usage.total_tokens,
+                "cache_tokens": usage.cache_tokens,
+                "reasoning_tokens": usage.reasoning_tokens,
                 "last_success_at": usage.last_success_at,
                 "last_error_at": usage.last_error_at,
                 "last_error_message": usage.last_error_message

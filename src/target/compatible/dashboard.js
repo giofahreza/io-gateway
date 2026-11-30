@@ -340,7 +340,6 @@ function buildCompatibleCard(account) {
       ? 'Connected' + (connection.email ? ' as ' + connection.email : '')
       : connection.status === 'expired' ? 'Sign-in expired. Reconnect to show quota.' : '';
     const formats = [account.base_url && 'OpenAI', account.anthropic_base_url && 'Anthropic'].filter(Boolean).join(' + ');
-    const pill = (value, label) => '<span class="stat-pill"><span class="stat-pill-value">' + value + '</span><span class="stat-pill-label">' + label + '</span></span>';
     // Same shape as the other provider cards: URLs live under Connection details and models carry their cmp: prefix.
     const shown = Object.assign({}, account, {base_url: '', openai_base_url: account.base_url, models: account.models.map(id => 'cmp:' + id)});
     const rows = connectionRows('compatible', shown, quota).concat([
@@ -354,8 +353,7 @@ function buildCompatibleCard(account) {
     return '<div class="card">' + renderAccountHeader(account.label, 'compatible', account)
       + '<div class="stat-pills">'
       + '<span class="stat-pill"><span class="stat-pill-label">format</span><span class="stat-pill-value">' + escapeHtml(formats) + '</span></span>'
-      + pill(account.requests || 0, 'req') + pill(account.errors || 0, 'err')
-      + pill(account.input_tokens || 0, 'in tok') + pill(account.output_tokens || 0, 'out tok') + pill(account.total_tokens || 0, 'total tok')
+      + accountUsagePills(account)
       + '</div>'
       + (quota
         ? renderQuotaBars(quota, {provider:'compatible',key:key})

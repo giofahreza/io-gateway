@@ -21,13 +21,15 @@ const context = vm.createContext({
   accountDetailStateKey:()=>'',detailToggleAttrs:()=>'',renderAttentionDetails:()=>'',
   renderAccountModels:account=>'<models>'+account.models.join(',')+'</models>',
 });
-for (const name of ['renderUsageCredits','renderProviderCards','connectionRows','renderMetaLine','renderDateTimeMetaLine','renderLongMetaLine','firstPresent','renderMetaDetails']) {
+for (const name of ['formatNumber','accountUsagePills','renderUsageCredits','renderProviderCards','connectionRows','renderMetaLine','renderDateTimeMetaLine','renderLongMetaLine','firstPresent','renderMetaDetails']) {
   const start=main.indexOf('      function '+name+'(');
   const end=main.indexOf('\n      function ',start+1);
   vm.runInContext(main.slice(start,end),context);
 }
 vm.runInContext(fs.readFileSync(new URL('../src/target/compatible/dashboard.js',import.meta.url),'utf8'),context);
 await context.refreshCompatibleAccounts();
+assert.match(context.accountUsagePills({input_tokens:1234567,cache_tokens:1000}), /1,234,567/);
+assert.match(context.accountUsagePills({input_tokens:1234567,cache_tokens:1000}), /1,000/);
 assert.match(elements.get('qwenCards').innerHTML,/15000/);
 assert.ok(!elements.get('compatibleCards').innerHTML.includes('15000'));
 assert.match(elements.get('compatibleCards').innerHTML,/Other API/);

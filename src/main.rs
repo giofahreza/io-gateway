@@ -2081,6 +2081,10 @@ async fn main() {
             }
         }
     }
+    // History migrations can scan a large existing database. Finish them
+    // before the persistence worker and listener start accepting new work.
+    usage_store::initialize(&cfg)
+        .unwrap_or_else(|err| panic!("failed to initialize usage history: {err}"));
     let disabled = cfg
         .disabled_files
         .clone()
@@ -2388,6 +2392,10 @@ async fn main() {
         )
         .route("/usage/history.json", any(usage_history_route))
         .route("/usage/context-history.json", any(context_history_route))
+        .route(
+            "/usage/context-filter-options.json",
+            any(context_filter_options_route),
+        )
         .route("/temp-files/:name", any(temp_file_route))
         .route("/docs", any(source::openapi::swagger_ui_redirect))
         .route("/docs/", any(source::openapi::swagger_ui_root))
@@ -3792,12 +3800,38 @@ async fn dashboard() -> impl IntoResponse {
         width: auto;
         min-width: 110px;
       }
-      .chart-custom-controls {
-        display: flex;
-        align-items: flex-end;
-        gap: 8px;
-        flex-wrap: wrap;
+      .context-filter-picker, .context-date-picker { position: relative; min-width: 160px; }
+      .context-date-picker { min-width: 255px; }
+      .context-filter-picker > summary, .context-date-picker > summary {
+        cursor: pointer; min-height: 38px; box-sizing: border-box; padding: 10px 12px;
+        border: 1px solid var(--border); border-radius: 8px; color: var(--text); list-style: none;
+        background: var(--surface-alt); font-size: 12px;
       }
+      .context-filter-picker > summary::-webkit-details-marker, .context-date-picker > summary::-webkit-details-marker { display: none; }
+      .context-filter-picker > summary::after, .context-date-picker > summary::after { content: ' ▾'; float: right; }
+      .context-filter-picker > summary:focus-visible, .context-date-picker > summary:focus-visible,
+      .context-filter-pill button:focus-visible { outline: 2px solid var(--accent-cyan, #38bdf8); outline-offset: 2px; }
+      .context-filter-menu, .context-date-menu {
+        position: absolute; z-index: 30; top: calc(100% + 4px); left: 0; width: min(320px, 80vw);
+        box-sizing: border-box; padding: 10px; background: var(--surface); border: 1px solid var(--border);
+        border-radius: 10px; box-shadow: 0 8px 24px #0004;
+      }
+      .context-filter-menu input, .context-date-menu input { width: 100%; box-sizing: border-box; }
+      .context-filter-options { max-height: 230px; overflow-y: auto; margin-top: 5px; }
+      .context-filter-option { display: block; width: 100%; text-align: left; padding: 9px; background: transparent; color: var(--text); border: 0; cursor: pointer; overflow-wrap: anywhere; }
+      .context-filter-option:hover, .context-filter-option:focus { background: var(--surface-hover, #80808033); }
+      .context-filter-option[aria-pressed="true"] { color: var(--accent-cyan, #38bdf8); font-weight: 700; }
+      .context-date-menu { display: grid; gap: 10px; }
+      .context-date-menu p { margin: 0; }
+      .context-date-menu .secondary-button { width: 100%; }
+      .context-filter-pills { display: flex; flex-wrap: wrap; gap: 6px; margin: 2px 0 10px; }
+      .context-filter-pills:empty { display: none; }
+      .context-filter-pill { display: inline-flex; align-items: center; max-width: 100%; border: 1px solid var(--border); border-radius: 999px; background: var(--surface-alt); color: var(--text); font-size: 12px; }
+      .context-filter-pill span { padding-left: 10px; overflow-wrap: anywhere; }
+      .context-filter-pill .context-pill-kind { padding-right: 3px; color: var(--muted); font-weight: 600; }
+      .context-filter-pill button { width: auto; min-width: 34px; height: 34px; padding: 0 9px; color: var(--muted); background: transparent; border: 0; border-radius: 999px; cursor: pointer; font-size: 18px; }
+      .context-filter-pill button:hover { color: var(--text); }
+      #contextFilterError:empty { display: none; }
       .chart-legend {
         display: flex;
         gap: 10px;
@@ -5363,6 +5397,11 @@ async fn dashboard() -> impl IntoResponse {
         .overview-card { padding: 16px; }
         .overview-value { font-size: 28px; }
         .chart-wrap { height: 240px; }
+        #contextFilterControls { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        #contextFilterControls > .chart-field:first-child { grid-column: 1 / -1; }
+        #contextFilterControls .context-filter-picker, #contextFilterControls .context-date-picker { min-width: 0; width: 100%; }
+        #contextFilterControls > .chart-field:nth-child(2n + 3) .context-filter-menu { left: auto; right: 0; }
+        .overview-value { overflow-wrap: anywhere; }
         .settings-tabs {
           display: flex;
           grid-template-columns: none;
@@ -5449,22 +5488,22 @@ async fn dashboard() -> impl IntoResponse {
         <div class="overview-card">
           <div class="overview-label">Requests</div>
           <div id="overviewRequests" class="overview-value">...</div>
-          <div class="overview-note">Last recorded total</div>
+          <div class="overview-note">All recorded time</div>
         </div>
         <div class="overview-card">
           <div class="overview-label">Errors</div>
           <div id="overviewErrors" class="overview-value">...</div>
-          <div id="overviewErrorNote" class="overview-note">Waiting for data</div>
+          <div class="overview-note">All recorded time</div>
         </div>
         <div class="overview-card">
-          <div class="overview-label">Accounts</div>
-          <div id="overviewAccounts" class="overview-value">...</div>
-          <div id="overviewProviderNote" class="overview-note">Across providers</div>
+          <div class="overview-label">Input tokens</div>
+          <div id="overviewInputTokens" class="overview-value">...</div>
+          <div class="overview-note">All recorded time · includes cache</div>
         </div>
         <div class="overview-card">
-          <div class="overview-label">Attention</div>
-          <div id="overviewAttention" class="overview-value">...</div>
-          <div id="overviewAttentionNote" class="overview-note">Loading status</div>
+          <div class="overview-label">Output tokens</div>
+          <div id="overviewOutputTokens" class="overview-value">...</div>
+          <div class="overview-note">All recorded time · includes reasoning</div>
         </div>
       </section>
       <details id="chartDetails" class="chart-section" open>
@@ -5476,34 +5515,24 @@ async fn dashboard() -> impl IntoResponse {
           </span>
           <div class="chart-legend" id="chartLegend"></div>
         </summary>
-        <div id="contextRangeControls" class="chart-controls">
-          <label class="chart-field" for="contextRangeSelect">
-            <span>Range</span>
-            <select id="contextRangeSelect">
-              <option value="hour">1 hour</option>
-              <option value="day">1 day</option>
-              <option value="week">1 week</option>
-              <option value="custom">Custom</option>
-            </select>
-          </label>
-          <div id="contextCustomControls" class="chart-custom-controls" hidden>
-            <label class="chart-field" for="contextCustomHours">
-              <span>Hours</span>
-              <input id="contextCustomHours" type="number" min="1" max="720" step="1" value="24">
-            </label>
-            <label class="chart-field" for="contextBucketMinutes">
-              <span>Bucket</span>
-              <select id="contextBucketMinutes">
-                <option value="1">1 min</option>
-                <option value="5">5 min</option>
-                <option value="15">15 min</option>
-                <option value="30">30 min</option>
-                <option value="60">60 min</option>
-              </select>
-            </label>
-            <button type="button" id="contextApplyRangeBtn" class="secondary-button">Apply</button>
+        <div class="chart-controls" id="contextFilterControls">
+          <div class="chart-field"><span>Date and time</span>
+            <details class="context-date-picker" id="contextDatePicker"><summary id="contextDateSummary" aria-label="Choose date and time interval">Last 24 hours</summary>
+              <div class="context-date-menu">
+                <label class="chart-field" for="contextStart">From <input id="contextStart" type="datetime-local"></label>
+                <label class="chart-field" for="contextEnd">To <input id="contextEnd" type="datetime-local"></label>
+                <p class="muted">Changes apply automatically. Choose up to 30 days.</p>
+                <button type="button" id="contextUseLatest" class="secondary-button">Use latest 24 hours</button>
+              </div>
+            </details>
           </div>
+          <div class="chart-field"><span>Provider</span><details class="context-filter-picker" data-field="provider"><summary>Add providers</summary><div class="context-filter-menu"><input type="search" aria-label="Search providers" placeholder="Search providers"><div class="context-filter-options"></div></div></details></div>
+          <div class="chart-field"><span>Account</span><details class="context-filter-picker" data-field="account_key"><summary>Add accounts</summary><div class="context-filter-menu"><input type="search" aria-label="Search accounts" placeholder="Search accounts"><div class="context-filter-options"></div></div></details></div>
+          <div class="chart-field"><span>API key</span><details class="context-filter-picker" data-field="api_key_id"><summary>Add API keys</summary><div class="context-filter-menu"><input type="search" aria-label="Search API keys" placeholder="Search API keys"><div class="context-filter-options"></div></div></details></div>
+          <div class="chart-field"><span>Model</span><details class="context-filter-picker" data-field="model"><summary>Add models</summary><div class="context-filter-menu"><input type="search" aria-label="Search models" placeholder="Search models"><div class="context-filter-options"></div></div></details></div>
         </div>
+        <div id="contextFilterPills" class="context-filter-pills" aria-label="Selected filters"></div>
+        <p id="contextFilterError" role="status" class="muted"></p>
         <div class="chart-wrap"><canvas id="contextChart"></canvas></div>
       </details>
       <section class="custom-model-section" aria-labelledby="customModelsTitle">
@@ -5667,7 +5696,6 @@ async fn dashboard() -> impl IntoResponse {
       let copilotDeviceExpiresAt = 0;
       let providerRowArrangeTimer = null;
       const THEME_KEY = 'io-gateway-theme';
-      const CONTEXT_RANGE_KEY = 'io-gateway-context-range';
       const PROVIDER_DASHBOARD_SETTINGS_KEY = 'io-gateway-provider-dashboard-settings';
       const dashboardProviderKeys = [
         'codex',
@@ -5722,6 +5750,8 @@ async fn dashboard() -> impl IntoResponse {
       const dashboardState = {
         totalRequests: 0,
         totalErrors: 0,
+        totalInputTokens: 0,
+        totalOutputTokens: 0,
         providers: {
           codex: [],
           agw: [],
@@ -7648,20 +7678,13 @@ async fn dashboard() -> impl IntoResponse {
         const providersWithAccounts = new Set(accounts.map(function(item) {
           return item.provider === 'compatible' && isQwenCloudAccount(item.account) ? 'qwen' : item.provider;
         })).size;
-        const attentionItems = accounts.map(function(item) {
-          return { item: item, reasons: accountAttentionReasons(item) };
-        }).filter(function(entry) { return entry.reasons.length > 0; });
-        const errorAccounts = attentionItems.filter(function(entry) { return entry.reasons.indexOf('errors') !== -1; }).length;
-        const attentionCount = attentionItems.length;
+        const attentionCount = accounts.filter(function(item) { return accountAttentionReasons(item).length > 0; }).length;
         setText('overviewRequests', formatNumber(dashboardState.totalRequests));
         setText('overviewErrors', formatNumber(dashboardState.totalErrors));
-        setText('overviewErrorNote', errorAccounts ? errorAccounts + ' accounts reporting errors' : 'No account errors reported');
-        setText('overviewAccounts', formatNumber(totalAccounts));
-        setText('overviewProviderNote', providersWithAccounts + ' active providers');
-        setText('overviewAttention', formatNumber(attentionCount));
-        setText('overviewAttentionNote', attentionCount ? 'Review highlighted items' : 'No obvious issues');
+        setText('overviewInputTokens', formatNumber(dashboardState.totalInputTokens));
+        setText('overviewOutputTokens', formatNumber(dashboardState.totalOutputTokens));
         setText('pageSubtitle', totalAccounts
-          ? totalAccounts + ' accounts across ' + providersWithAccounts + ' providers'
+          ? formatNumber(totalAccounts) + ' accounts across ' + formatNumber(providersWithAccounts) + ' providers' + (attentionCount ? ' · ' + formatNumber(attentionCount) + ' need attention' : '')
           : 'No accounts loaded yet');
         applyProviderRowArrangement();
       }
@@ -8799,13 +8822,19 @@ async fn dashboard() -> impl IntoResponse {
           ? '<details class="muted account-models"' + detailToggleAttrs('models', key) + '><summary>Models <span class="model-count">(' + entries.length + modelSummaryCounts(entries, provider) + ')</span></summary>' + renderModelList(entries, provider) + '</details>'
           : '';
       }
+      function accountUsagePills(a) {
+        return [['requests','req'], ['errors','err'], ['prompt_total','prompt'],
+          ['input_tokens','in tok'], ['output_tokens','out tok'], ['total_tokens','total tok'],
+          ['cache_tokens','cache tok'], ['reasoning_tokens','reason tok']].map(function(item) {
+          return '<span class="stat-pill"><span class="stat-pill-value">' + formatNumber(a[item[0]]) + '</span><span class="stat-pill-label">' + item[1] + '</span></span>';
+        }).join('');
+      }
       function buildCard(a, quota) {
         var key = a.file_name || a.label;
         return '<div class="card">'
           + renderAccountHeader(accountLabel(a), 'codex', a)
           + '<div class="stat-pills">'
-          + '<span class="stat-pill"><span class="stat-pill-value">' + (a.requests || 0) + '</span><span class="stat-pill-label">req</span></span>'
-          + '<span class="stat-pill"><span class="stat-pill-value">' + (a.errors || 0) + '</span><span class="stat-pill-label">err</span></span>'
+          + accountUsagePills(a)
           + '</div>'
           + renderQuotaBars(quota, { provider: 'codex', key: key })
           + renderUsageCredits(quota)
@@ -8822,6 +8851,8 @@ async fn dashboard() -> impl IntoResponse {
         const accounts = data.accounts || [];
         dashboardState.totalRequests = data.total_requests || 0;
         dashboardState.totalErrors = data.total_errors || 0;
+        dashboardState.totalInputTokens = data.total_input_tokens || 0;
+        dashboardState.totalOutputTokens = data.total_output_tokens || 0;
         dashboardState.providers.codex = accounts;
         var cards = accounts.map(function(a) { return buildCard(a, lastQuota.get(a.file_name || a.label)); }).join('');
         renderProviderCards('codex', 'codexCards', 'codexBadgeCount', accounts, cards, 'No Codex accounts');
@@ -8849,8 +8880,7 @@ async fn dashboard() -> impl IntoResponse {
         return '<div class="card">'
           + renderAccountHeader(a.label || a.email || a.account_id || 'N/A', provider, a)
           + '<div class="stat-pills">'
-          + '<span class="stat-pill"><span class="stat-pill-value">' + (a.requests || 0) + '</span><span class="stat-pill-label">req</span></span>'
-          + '<span class="stat-pill"><span class="stat-pill-value">' + (a.errors || 0) + '</span><span class="stat-pill-label">err</span></span>'
+          + accountUsagePills(a)
           + extra + '</div>'
           + renderQuotaBars(quota, { provider: provider, key: key })
           + renderAccountModels(a, quota, provider, key)
@@ -8859,19 +8889,7 @@ async fn dashboard() -> impl IntoResponse {
           + '</div>';
       }
       function buildQwenCard(a, quota) {
-        var usage = '';
-        usage += '<span class="stat-pill"><span class="stat-pill-value">' + (a.requests || 0) + '</span><span class="stat-pill-label">req</span></span>';
-        usage += '<span class="stat-pill"><span class="stat-pill-value">' + (a.errors || 0) + '</span><span class="stat-pill-label">err</span></span>';
-        usage += '<span class="stat-pill"><span class="stat-pill-value">' + (a.prompt_total || 0) + '</span><span class="stat-pill-label">prompt</span></span>';
-        usage += '<span class="stat-pill"><span class="stat-pill-value">' + (a.input_tokens || 0) + '</span><span class="stat-pill-label">in tok</span></span>';
-        usage += '<span class="stat-pill"><span class="stat-pill-value">' + (a.output_tokens || 0) + '</span><span class="stat-pill-label">out tok</span></span>';
-        usage += '<span class="stat-pill"><span class="stat-pill-value">' + (a.total_tokens || 0) + '</span><span class="stat-pill-label">total tok</span></span>';
-        if (a.cache_tokens) {
-          usage += '<span class="stat-pill"><span class="stat-pill-value">' + a.cache_tokens + '</span><span class="stat-pill-label">cache tok</span></span>';
-        }
-        if (a.reasoning_tokens) {
-          usage += '<span class="stat-pill"><span class="stat-pill-value">' + a.reasoning_tokens + '</span><span class="stat-pill-label">reason tok</span></span>';
-        }
+        var usage = accountUsagePills(a);
         if (a.email) {
           usage += '<span class="stat-pill"><span class="stat-pill-label">email</span><span class="stat-pill-value">' + escapeHtml(a.email) + '</span></span>';
         }
@@ -8885,19 +8903,7 @@ async fn dashboard() -> impl IntoResponse {
           + '</div>';
       }
       function buildGrokCard(a, quota) {
-        var usage = '';
-        usage += '<span class="stat-pill"><span class="stat-pill-value">' + (a.requests || 0) + '</span><span class="stat-pill-label">req</span></span>';
-        usage += '<span class="stat-pill"><span class="stat-pill-value">' + (a.errors || 0) + '</span><span class="stat-pill-label">err</span></span>';
-        usage += '<span class="stat-pill"><span class="stat-pill-value">' + (a.prompt_total || 0) + '</span><span class="stat-pill-label">prompt</span></span>';
-        usage += '<span class="stat-pill"><span class="stat-pill-value">' + (a.input_tokens || 0) + '</span><span class="stat-pill-label">in tok</span></span>';
-        usage += '<span class="stat-pill"><span class="stat-pill-value">' + (a.output_tokens || 0) + '</span><span class="stat-pill-label">out tok</span></span>';
-        usage += '<span class="stat-pill"><span class="stat-pill-value">' + (a.total_tokens || 0) + '</span><span class="stat-pill-label">total tok</span></span>';
-        if (a.reasoning_tokens) {
-          usage += '<span class="stat-pill"><span class="stat-pill-value">' + a.reasoning_tokens + '</span><span class="stat-pill-label">reason tok</span></span>';
-        }
-        if (a.cache_tokens) {
-          usage += '<span class="stat-pill"><span class="stat-pill-value">' + a.cache_tokens + '</span><span class="stat-pill-label">cache tok</span></span>';
-        }
+        var usage = accountUsagePills(a);
         if (a.email) {
           usage += '<span class="stat-pill"><span class="stat-pill-label">email</span><span class="stat-pill-value">' + escapeHtml(a.email) + '</span></span>';
         }
@@ -9029,13 +9035,7 @@ async fn dashboard() -> impl IntoResponse {
         refreshDeepSeekAccounts();
       }
       function buildMiniMaxCard(a, quota) {
-        var usage = '';
-        usage += '<span class="stat-pill"><span class="stat-pill-value">' + (a.requests || 0) + '</span><span class="stat-pill-label">req</span></span>';
-        usage += '<span class="stat-pill"><span class="stat-pill-value">' + (a.errors || 0) + '</span><span class="stat-pill-label">err</span></span>';
-        usage += '<span class="stat-pill"><span class="stat-pill-value">' + (a.prompt_total || 0) + '</span><span class="stat-pill-label">prompt</span></span>';
-        usage += '<span class="stat-pill"><span class="stat-pill-value">' + (a.input_tokens || 0) + '</span><span class="stat-pill-label">in tok</span></span>';
-        usage += '<span class="stat-pill"><span class="stat-pill-value">' + (a.output_tokens || 0) + '</span><span class="stat-pill-label">out tok</span></span>';
-        usage += '<span class="stat-pill"><span class="stat-pill-value">' + (a.total_tokens || 0) + '</span><span class="stat-pill-label">total tok</span></span>';
+        var usage = accountUsagePills(a);
         return '<div class="card">'
           + renderAccountHeader(a.label || a.account_id || 'MiniMax', 'minimax', a)
           + '<div class="stat-pills">' + usage + '</div>'
@@ -9069,13 +9069,7 @@ async fn dashboard() -> impl IntoResponse {
         refreshMiniMaxAccounts();
       }
       function buildCopilotCard(a, quota) {
-        var usage = '';
-        usage += '<span class="stat-pill"><span class="stat-pill-value">' + (a.requests || 0) + '</span><span class="stat-pill-label">req</span></span>';
-        usage += '<span class="stat-pill"><span class="stat-pill-value">' + (a.errors || 0) + '</span><span class="stat-pill-label">err</span></span>';
-        usage += '<span class="stat-pill"><span class="stat-pill-value">' + (a.prompt_total || 0) + '</span><span class="stat-pill-label">prompt</span></span>';
-        usage += '<span class="stat-pill"><span class="stat-pill-value">' + (a.input_tokens || 0) + '</span><span class="stat-pill-label">in tok</span></span>';
-        usage += '<span class="stat-pill"><span class="stat-pill-value">' + (a.output_tokens || 0) + '</span><span class="stat-pill-label">out tok</span></span>';
-        usage += '<span class="stat-pill"><span class="stat-pill-value">' + (a.total_tokens || 0) + '</span><span class="stat-pill-label">total tok</span></span>';
+        var usage = accountUsagePills(a);
         if (a.login) {
           usage += '<span class="stat-pill"><span class="stat-pill-label">login</span><span class="stat-pill-value">' + escapeHtml(a.login) + '</span></span>';
         }
@@ -9119,19 +9113,7 @@ async fn dashboard() -> impl IntoResponse {
         refreshCopilotAccounts();
       }
       function buildClaudeCard(a, quota) {
-        var usage = '';
-        usage += '<span class="stat-pill"><span class="stat-pill-value">' + (a.requests || 0) + '</span><span class="stat-pill-label">req</span></span>';
-        usage += '<span class="stat-pill"><span class="stat-pill-value">' + (a.errors || 0) + '</span><span class="stat-pill-label">err</span></span>';
-        usage += '<span class="stat-pill"><span class="stat-pill-value">' + (a.prompt_total || 0) + '</span><span class="stat-pill-label">prompt</span></span>';
-        usage += '<span class="stat-pill"><span class="stat-pill-value">' + (a.input_tokens || 0) + '</span><span class="stat-pill-label">in tok</span></span>';
-        usage += '<span class="stat-pill"><span class="stat-pill-value">' + (a.output_tokens || 0) + '</span><span class="stat-pill-label">out tok</span></span>';
-        usage += '<span class="stat-pill"><span class="stat-pill-value">' + (a.total_tokens || 0) + '</span><span class="stat-pill-label">total tok</span></span>';
-        if (a.cache_tokens) {
-          usage += '<span class="stat-pill"><span class="stat-pill-value">' + a.cache_tokens + '</span><span class="stat-pill-label">cache tok</span></span>';
-        }
-        if (a.reasoning_tokens) {
-          usage += '<span class="stat-pill"><span class="stat-pill-value">' + a.reasoning_tokens + '</span><span class="stat-pill-label">reason tok</span></span>';
-        }
+        var usage = accountUsagePills(a);
         if (a.email) {
           usage += '<span class="stat-pill"><span class="stat-pill-label">email</span><span class="stat-pill-value">' + escapeHtml(a.email) + '</span></span>';
         }
@@ -9176,16 +9158,10 @@ async fn dashboard() -> impl IntoResponse {
         refreshClaudeAccounts();
       }
       function buildGlmCard(a, quota) {
-        var usage = '';
+        var usage = accountUsagePills(a);
         if (a.account_type) {
           usage += '<span class="stat-pill"><span class="stat-pill-label">type</span><span class="stat-pill-value">' + escapeHtml(a.account_type) + '</span></span>';
         }
-        usage += '<span class="stat-pill"><span class="stat-pill-value">' + (a.requests || 0) + '</span><span class="stat-pill-label">req</span></span>';
-        usage += '<span class="stat-pill"><span class="stat-pill-value">' + (a.errors || 0) + '</span><span class="stat-pill-label">err</span></span>';
-        usage += '<span class="stat-pill"><span class="stat-pill-value">' + (a.prompt_total || 0) + '</span><span class="stat-pill-label">prompt</span></span>';
-        usage += '<span class="stat-pill"><span class="stat-pill-value">' + (a.input_tokens || 0) + '</span><span class="stat-pill-label">in tok</span></span>';
-        usage += '<span class="stat-pill"><span class="stat-pill-value">' + (a.output_tokens || 0) + '</span><span class="stat-pill-label">out tok</span></span>';
-        usage += '<span class="stat-pill"><span class="stat-pill-value">' + (a.total_tokens || 0) + '</span><span class="stat-pill-label">total tok</span></span>';
         return '<div class="card">'
           + renderAccountHeader(a.label || a.account_id || 'GLM', 'glm', a)
           + '<div class="stat-pills">' + usage + '</div>'
@@ -9299,8 +9275,8 @@ async fn dashboard() -> impl IntoResponse {
           + renderCustomModelHeader(title, model)
           + '<div class="stat-pills">'
           + '<span class="stat-pill"><span class="stat-pill-label">id</span><span class="stat-pill-value"><code>' + escapeHtml(publicId) + '</code></span></span>'
-          + '<span class="stat-pill"><span class="stat-pill-label">steps</span><span class="stat-pill-value">' + routeGroupCount + '</span></span>'
-          + '<span class="stat-pill"><span class="stat-pill-label">targets</span><span class="stat-pill-value">' + targetCount + '</span></span>'
+          + '<span class="stat-pill"><span class="stat-pill-label">steps</span><span class="stat-pill-value">' + formatNumber(routeGroupCount) + '</span></span>'
+          + '<span class="stat-pill"><span class="stat-pill-label">targets</span><span class="stat-pill-value">' + formatNumber(targetCount) + '</span></span>'
           + '</div>'
           + '<div class="custom-model-route-list">'
           + routeRows
@@ -10117,106 +10093,216 @@ async fn dashboard() -> impl IntoResponse {
           return gradient;
         };
       }
-      const contextPresets = {
-        hour: { preset: 'hour', label: '1h', hours: 1, bucketMinutes: 1 },
-        day: { preset: 'day', label: '24h', hours: 24, bucketMinutes: 5 },
-        week: { preset: 'week', label: '7d', hours: 168, bucketMinutes: 60 }
-      };
-      let contextRange = readContextRange();
-      function clampInteger(value, min, max, fallback) {
-        var parsed = Number.parseInt(value, 10);
-        if (!Number.isFinite(parsed)) parsed = fallback;
-        return Math.max(min, Math.min(max, parsed));
-      }
-      function defaultBucketForHours(hours) {
-        if (hours <= 2) return 1;
-        if (hours <= 48) return 5;
-        return 60;
-      }
-      function contextRangeLabel(hours) {
-        if (hours === 1) return '1h';
-        if (hours % 24 === 0) return (hours / 24) + 'd';
-        return hours + 'h';
-      }
-      function normalizeContextRange(value) {
-        var preset = value && value.preset;
-        if (preset && preset !== 'custom' && contextPresets[preset]) {
-          return Object.assign({}, contextPresets[preset]);
+      // Each selection is stored with its provider where necessary so two
+      // providers with the same account or model name remain distinct.
+      let contextFilters = { provider: [], account_key: [], api_key_id: [], model: [] };
+      let contextDates = null; // null means the rolling last 24 hours
+      let contextChartRequest = 0;
+      let contextFilterOptions = {};
+      let contextFilterKeyLabels = {};
+      let contextFilterOptionRequest = 0;
+      let contextFilterOptionsLoading = false;
+      const contextFilterKinds = { provider: 'Provider', account_key: 'Account', api_key_id: 'API key', model: 'Model' };
+      function contextFilterDisplay(field, value, provider) {
+        if (field === 'provider') return providerLabels[value] || value;
+        if (field === 'api_key_id') {
+          const key = (dashboardState.apiKeys || []).find(function(item) { return item.id === value; });
+          const label = key && key.label || contextFilterKeyLabels[value];
+          return label ? label + ' (' + value + ')' : value;
         }
-        if (preset !== 'custom') {
-          return Object.assign({}, contextPresets.day);
+        if (field === 'account_key') {
+          const account = (dashboardState.apiKeyAccounts || []).find(function(item) { return item.key === value && (!provider || item.provider === provider); });
+          return account && account.label && account.label !== value ? account.label + ' (' + value + ')' : value;
         }
-        var hours = clampInteger(value && value.hours, 1, 720, 24);
-        var bucketMinutes = clampInteger(value && (value.bucketMinutes || value.bucket_minutes), 1, 60, defaultBucketForHours(hours));
-        return { preset: 'custom', label: contextRangeLabel(hours), hours: hours, bucketMinutes: bucketMinutes };
+        return value;
       }
-      function readContextRange() {
+      function contextFilterSelected(field, value, provider) {
+        return contextFilters[field].some(function(item) { return item.value === value && item.provider === (provider || ''); });
+      }
+      function contextFilterParams(includeModels) {
+        const params = new URLSearchParams();
+        const fields = { provider: 'providers', account_key: 'account_options', api_key_id: 'api_key_ids', model: 'model_options' };
+        Object.keys(fields).forEach(function(field) {
+          if (field === 'model' && !includeModels) return;
+          if (!contextFilters[field].length) return;
+          const paired = field === 'account_key' || field === 'model';
+          const values = contextFilters[field].map(function(item) { return paired ? { provider: item.provider, value: item.value } : item.value; });
+          params.set(fields[field], JSON.stringify(values));
+        });
+        return params;
+      }
+      function renderContextFilterPicker(picker) {
+        const field = picker.dataset.field;
+        const query = picker.querySelector('input[type=search]').value.trim().toLowerCase();
+        const paired = field === 'account_key' || field === 'model';
+        const items = (paired ? contextFilterOptions[field + '_options'] : contextFilterOptions[field]) || [];
+        const values = items.map(function(item) { return paired ? item : { value: item, provider: '' }; }).filter(function(item) {
+          return (contextFilterDisplay(field, item.value, item.provider) + ' ' + item.value + ' ' + (providerLabels[item.provider] || item.provider || '')).toLowerCase().includes(query);
+        });
+        picker.querySelector('.context-filter-options').innerHTML = contextFilterOptionsLoading ? '<div class="muted">Loading options…</div>' : values.map(function(item) {
+          const selected = contextFilterSelected(field, item.value, item.provider);
+          const suffix = paired ? ' — ' + (providerLabels[item.provider] || item.provider) : '';
+          return '<button type="button" class="context-filter-option" aria-pressed="' + selected + '" data-value="' + escapeHtml(item.value) + '" data-provider="' + escapeHtml(item.provider || '') + '">' + (selected ? '✓ ' : '') + escapeHtml(contextFilterDisplay(field, item.value, item.provider) + suffix) + '</button>';
+        }).join('') + (!values.length ? '<div class="muted">No matching options</div>' : '');
+      }
+      function renderContextFilterPills() {
+        const host = document.getElementById('contextFilterPills');
+        host.innerHTML = Object.keys(contextFilterKinds).map(function(field) {
+          return contextFilters[field].map(function(item, index) {
+            const suffix = item.provider ? ' — ' + (providerLabels[item.provider] || item.provider) : '';
+            const value = contextFilterDisplay(field, item.value, item.provider) + suffix;
+            return '<span class="context-filter-pill"><span class="context-pill-kind">' + escapeHtml(contextFilterKinds[field]) + ':</span><span>' + escapeHtml(value) + '</span><button type="button" data-field="' + field + '" data-index="' + index + '" aria-label="' + escapeHtml('Remove ' + contextFilterKinds[field] + ' ' + value) + '">×</button></span>';
+          }).join('');
+        }).join('');
+      }
+      function contextSelectionsChanged() {
+        renderContextFilterPills();
+        loadContextFilterOptions();
+        refreshContextChart();
+      }
+      function removeContextFilter(field, index) {
+        const removed = contextFilters[field].splice(index, 1)[0];
+        if (!removed) return;
+        // An account/model selection implies its provider. Removing that
+        // provider removes its paired selections, avoiding an invisible filter.
+        if (field === 'provider') {
+          ['account_key', 'model'].forEach(function(name) {
+            contextFilters[name] = contextFilters[name].filter(function(item) { return item.provider !== removed.value; });
+          });
+        }
+        contextSelectionsChanged();
+      }
+      function selectContextFilter(field, value, provider) {
+        provider = provider || '';
+        const index = contextFilters[field].findIndex(function(item) { return item.value === value && item.provider === provider; });
+        if (index >= 0) { removeContextFilter(field, index); return; }
+        if (contextFilters[field].length >= 100 || (provider && !contextFilterSelected('provider', provider, '') && contextFilters.provider.length >= 100)) {
+          document.getElementById('contextFilterError').textContent = 'Choose at most 100 values per filter.';
+          return;
+        }
+        if ((field === 'account_key' || field === 'model') && provider && !contextFilterSelected('provider', provider, '')) {
+          contextFilters.provider.push({ value: provider, provider: '' });
+        }
+        contextFilters[field].push({ value: value, provider: provider });
+        document.getElementById('contextFilterError').textContent = '';
+        contextSelectionsChanged();
+      }
+      function configureContextFilterPickers() {
+        document.querySelectorAll('.context-filter-picker').forEach(function(picker) {
+          const search = picker.querySelector('input[type=search]');
+          search.addEventListener('input', function() { renderContextFilterPicker(picker); });
+          picker.addEventListener('toggle', function() {
+            if (!picker.open) { search.value = ''; renderContextFilterPicker(picker); return; }
+            document.querySelectorAll('.context-filter-picker, .context-date-picker').forEach(function(other) { if (other !== picker) other.open = false; });
+            search.value = ''; renderContextFilterPicker(picker); search.focus();
+          });
+          picker.addEventListener('keydown', function(event) { if (event.key === 'Escape') { picker.open = false; picker.querySelector('summary').focus(); } });
+          picker.querySelector('.context-filter-options').addEventListener('click', function(event) {
+            const button = event.target.closest('button[data-value]');
+            if (!button) return;
+            selectContextFilter(picker.dataset.field, button.dataset.value, button.dataset.provider || '');
+            picker.open = false; picker.querySelector('summary').focus();
+          });
+        });
+        document.getElementById('contextFilterPills').addEventListener('click', function(event) {
+          const button = event.target.closest('button[data-field]');
+          if (!button) return;
+          const field = button.dataset.field;
+          removeContextFilter(field, Number(button.dataset.index));
+          const next = document.querySelector('#contextFilterPills button') || document.querySelector('.context-filter-picker[data-field="' + field + '"] > summary');
+          if (next) next.focus();
+        });
+        document.addEventListener('click', function(event) {
+          document.querySelectorAll('.context-filter-picker[open], .context-date-picker[open]').forEach(function(picker) {
+            if (!picker.contains(event.target)) picker.open = false;
+          });
+        });
+      }
+      async function loadContextFilterOptions() {
+        const requestId = ++contextFilterOptionRequest;
+        contextFilterOptionsLoading = true;
+        document.querySelectorAll('.context-filter-picker').forEach(renderContextFilterPicker);
         try {
-          var saved = JSON.parse(localStorage.getItem(CONTEXT_RANGE_KEY) || 'null');
-          return normalizeContextRange(saved);
+          const response = await adminFetch('/usage/context-filter-options.json?' + contextFilterParams(false).toString(), { cache: 'no-store' });
+          if (!response || !response.ok) throw new Error('Unable to load filter options');
+          const data = await response.json();
+          if (requestId !== contextFilterOptionRequest) return;
+          contextFilterOptions = data;
+          contextFilterOptionsLoading = false;
+          if (document.getElementById('contextFilterError').textContent === 'Could not load filter options.') document.getElementById('contextFilterError').textContent = '';
+          document.querySelectorAll('.context-filter-picker').forEach(renderContextFilterPicker);
         } catch (_) {
-          return Object.assign({}, contextPresets.day);
+          if (requestId !== contextFilterOptionRequest) return;
+          contextFilterOptionsLoading = false;
+          contextFilterOptions = {};
+          document.querySelectorAll('.context-filter-picker').forEach(renderContextFilterPicker);
+          document.getElementById('contextFilterError').textContent = 'Could not load filter options.';
         }
       }
-      function writeContextRange(range) {
+      async function loadContextFilterKeyLabels() {
         try {
-          localStorage.setItem(CONTEXT_RANGE_KEY, JSON.stringify(range));
+          const response = await adminFetch('/admin/api-keys');
+          if (!response || !response.ok) return;
+          const data = await response.json();
+          (data.keys || []).forEach(function(key) { contextFilterKeyLabels[key.id] = key.label; });
+          document.querySelectorAll('.context-filter-picker[open]').forEach(renderContextFilterPicker);
+          renderContextFilterPills();
         } catch (_) {}
       }
+      function contextDateLabel() {
+        if (!contextDates) return 'Last 24 hours';
+        const options = { dateStyle: 'medium', timeStyle: 'short' };
+        return new Date(contextDates.start).toLocaleString(undefined, options) + ' – ' + new Date(contextDates.end).toLocaleString(undefined, options);
+      }
+      function localDateTimeValue(date) {
+        const local = new Date(date.getTime() - date.getTimezoneOffset() * 60000);
+        return local.toISOString().slice(0, 16);
+      }
+      function syncContextDateInputs() {
+        const end = contextDates ? new Date(contextDates.end) : new Date();
+        const start = contextDates ? new Date(contextDates.start) : new Date(end.getTime() - 24 * 3600000);
+        document.getElementById('contextStart').value = localDateTimeValue(start);
+        document.getElementById('contextEnd').value = localDateTimeValue(end);
+      }
+      function applyContextDates() {
+        const start = document.getElementById('contextStart').value;
+        const end = document.getElementById('contextEnd').value;
+        const from = new Date(start), to = new Date(end);
+        const error = document.getElementById('contextFilterError');
+        if (!start || !end || !Number.isFinite(from.getTime()) || !Number.isFinite(to.getTime()) || to <= from || to - from > 720 * 3600000) {
+          error.textContent = 'Choose a valid start and end, up to 30 days apart.'; return;
+        }
+        error.textContent = '';
+        contextDates = { start: from.toISOString(), end: to.toISOString() };
+        document.getElementById('contextDateSummary').textContent = contextDateLabel();
+        refreshContextChart();
+      }
+      function configureContextFilters() {
+        configureContextFilterPickers();
+        const picker = document.getElementById('contextDatePicker');
+        picker.addEventListener('toggle', function() {
+          if (!picker.open) return;
+          document.querySelectorAll('.context-filter-picker').forEach(function(other) { other.open = false; });
+          syncContextDateInputs();
+        });
+        picker.addEventListener('keydown', function(event) { if (event.key === 'Escape') { picker.open = false; picker.querySelector('summary').focus(); } });
+        ['contextStart', 'contextEnd'].forEach(function(id) { document.getElementById(id).addEventListener('change', applyContextDates); });
+        document.getElementById('contextUseLatest').addEventListener('click', function() {
+          contextDates = null;
+          document.getElementById('contextFilterError').textContent = '';
+          document.getElementById('contextDateSummary').textContent = contextDateLabel();
+          syncContextDateInputs();
+          picker.open = false;
+          picker.querySelector('summary').focus();
+          refreshContextChart();
+        });
+      }
       function updateContextTitle() {
-        setText('contextChartTitle', 'Context Usage (' + contextRange.label + ')');
-      }
-      function syncContextRangeControls() {
-        updateContextTitle();
-        var select = document.getElementById('contextRangeSelect');
-        var customControls = document.getElementById('contextCustomControls');
-        var hoursInput = document.getElementById('contextCustomHours');
-        var bucketSelect = document.getElementById('contextBucketMinutes');
-        if (select) select.value = contextRange.preset;
-        if (customControls) customControls.hidden = contextRange.preset !== 'custom';
-        if (hoursInput) hoursInput.value = contextRange.hours;
-        if (bucketSelect) bucketSelect.value = String(contextRange.bucketMinutes);
-      }
-      function applyContextRange(range, refreshNow) {
-        contextRange = normalizeContextRange(range);
-        writeContextRange(contextRange);
-        syncContextRangeControls();
-        if (refreshNow) refreshContextChart();
-      }
-      function configureContextRangeControls() {
-        syncContextRangeControls();
-        var select = document.getElementById('contextRangeSelect');
-        var applyButton = document.getElementById('contextApplyRangeBtn');
-        if (select) {
-          select.addEventListener('change', function() {
-            var preset = select.value;
-            if (preset === 'custom') {
-              applyContextRange({
-                preset: 'custom',
-                hours: document.getElementById('contextCustomHours')?.value || contextRange.hours,
-                bucketMinutes: document.getElementById('contextBucketMinutes')?.value || contextRange.bucketMinutes
-              }, true);
-            } else {
-              applyContextRange({ preset: preset }, true);
-            }
-          });
-        }
-        if (applyButton) {
-          applyButton.addEventListener('click', function() {
-            applyContextRange({
-              preset: 'custom',
-              hours: document.getElementById('contextCustomHours')?.value || 24,
-              bucketMinutes: document.getElementById('contextBucketMinutes')?.value || 5
-            }, true);
-          });
-        }
+        setText('contextChartTitle', 'Context Usage');
       }
       function configureChartDisclosure() {
         const details = document.getElementById('chartDetails');
         if (!details) return;
-        if (window.matchMedia('(max-width: 768px)').matches) {
-          details.removeAttribute('open');
-        }
         details.addEventListener('toggle', function() {
           if (details.open) {
             refreshContextChart();
@@ -10229,13 +10315,6 @@ async fn dashboard() -> impl IntoResponse {
         if (contextChart) {
           contextChart.destroy();
           contextChart = null;
-        }
-      }
-      function formatCompact(value) {
-        try {
-          return new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 }).format(Number(value || 0));
-        } catch (_) {
-          return formatNumber(value);
         }
       }
       function sumBucketField(buckets, field) {
@@ -10251,26 +10330,43 @@ async fn dashboard() -> impl IntoResponse {
         var cache = sumBucketField(buckets, 'cache_tokens');
         var reasoning = sumBucketField(buckets, 'reasoning_tokens');
         if (!input && !output && !cache && !reasoning) {
-          summary.textContent = contextRange.label + ': no recorded usage';
+          summary.textContent = contextDateLabel() + ': no recorded usage';
           return;
         }
-        summary.textContent = contextRange.label + ': '
-          + formatCompact(input) + ' input, '
-          + formatCompact(output) + ' output, '
-          + formatCompact(cache) + ' cache, '
-          + formatCompact(reasoning) + ' reasoning';
+        summary.textContent = contextDateLabel() + ': '
+          + formatNumber(input) + ' input, '
+          + formatNumber(output) + ' output, '
+          + formatNumber(cache) + ' cache, '
+          + formatNumber(reasoning) + ' reasoning';
       }
       async function refreshContextChart() {
+        const requestId = ++contextChartRequest;
+        setText('contextUsageSummary', 'Loading usage…');
         try {
           const chartDetails = document.getElementById('chartDetails');
-          const params = new URLSearchParams({
-            hours: String(contextRange.hours),
-            bucket_minutes: String(contextRange.bucketMinutes)
-          });
-          const res = await adminFetch('/usage/context-history.json?' + params.toString());
+          const params = contextFilterParams(true);
+          if (contextDates) {
+            const hours = (new Date(contextDates.end) - new Date(contextDates.start)) / 3600000;
+            params.set('start_at', contextDates.start);
+            params.set('end_at', contextDates.end);
+            params.set('bucket_minutes', hours <= 2 ? '1' : hours <= 48 ? '5' : '60');
+          } else {
+            params.set('hours', '24');
+            params.set('bucket_minutes', '5');
+          }
+          const res = await adminFetch('/usage/context-history.json?' + params.toString(), { cache: 'no-store' });
           if (!res) return;
+          if (requestId !== contextChartRequest) return;
+          if (!res.ok) throw new Error('Usage history returned ' + res.status);
           const data = await res.json();
-          const labels = data.labels || [];
+          if (requestId !== contextChartRequest) return;
+          if (document.getElementById('contextFilterError').textContent === 'Could not load filtered usage. Try again.') document.getElementById('contextFilterError').textContent = '';
+          const labels = Array.isArray(data.timestamps) ? data.timestamps.map(function(timestamp) {
+            const options = data.hours > 48
+              ? { month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit' }
+              : { hour: '2-digit', minute: '2-digit', second: '2-digit' };
+            return new Date(timestamp * 1000).toLocaleString(undefined, options);
+          }) : (data.labels || []);
           const buckets = data.buckets || [];
           updateContextSummary(buckets);
           updateContextTitle();
@@ -10427,8 +10523,12 @@ async fn dashboard() -> impl IntoResponse {
               });
             });
           }
-        } catch (_) {
-          // Chart refresh is best-effort
+        } catch (error) {
+          if (requestId !== contextChartRequest) return;
+          ensureChartDestroyed();
+          setText('contextUsageSummary', 'Unable to load usage');
+          document.getElementById('contextFilterError').textContent = 'Could not load filtered usage. Try again.';
+          console.error('Context usage refresh failed', error);
         }
       }
     </script>
@@ -11916,6 +12016,8 @@ async fn dashboard() -> impl IntoResponse {
       async function startDashboard() {
         await refreshDashboardSnapshot(true);
         renderDashboardSnapshot();
+        loadContextFilterOptions();
+        loadContextFilterKeyLabels();
         refreshContextChart();
         refreshCustomModels();
         if (dashboardIntervalsStarted) {
@@ -11975,7 +12077,7 @@ async fn dashboard() -> impl IntoResponse {
         showAdminLogin('Logged out.');
       });
       configureMobileNav();
-      configureContextRangeControls();
+      configureContextFilters();
       configureChartDisclosure();
       window.addEventListener('resize', scheduleProviderRowArrangement);
       applyProviderDashboardSettings();
@@ -12918,6 +13020,12 @@ async fn dashboard_json(State(state): State<AppState>, headers: HeaderMap) -> Re
                 "account_id": a.account_id,
                 "requests": a.requests,
                 "errors": a.errors,
+                "prompt_total": a.prompt_total,
+                "input_tokens": a.input_tokens,
+                "output_tokens": a.output_tokens,
+                "total_tokens": a.total_tokens,
+                "cache_tokens": a.cache_tokens,
+                "reasoning_tokens": a.reasoning_tokens,
                 "file_name": file_name,
                 "enabled": enabled,
                 "expired_at": expired_at,
@@ -16284,7 +16392,108 @@ struct ContextHistoryQuery {
     #[serde(default)]
     account_key: Option<String>,
     #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    api_key_id: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    providers: Option<String>,
+    #[serde(default)]
+    account_options: Option<String>,
+    #[serde(default)]
+    api_key_ids: Option<String>,
+    #[serde(default)]
+    model_options: Option<String>,
+    #[serde(default)]
+    start_at: Option<String>,
+    #[serde(default)]
+    end_at: Option<String>,
+    #[serde(default)]
     per_model: bool,
+}
+
+#[derive(Default, Deserialize)]
+struct ContextFilterOptionsQuery {
+    provider: Option<String>,
+    account_key: Option<String>,
+    api_key_id: Option<String>,
+    providers: Option<String>,
+    account_options: Option<String>,
+    api_key_ids: Option<String>,
+}
+
+fn parse_context_strings(value: Option<&str>) -> Result<Vec<String>, String> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let items: Vec<String> = serde_json::from_str(value).map_err(|_| "Invalid filter array")?;
+    if items.len() > 100
+        || items
+            .iter()
+            .any(|item| item.trim().is_empty() || item.len() > 4096)
+    {
+        return Err("Invalid filter array".to_string());
+    }
+    Ok(items)
+}
+
+fn parse_context_pairs(value: Option<&str>) -> Result<Vec<usage_store::ContextPair>, String> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let items: Vec<usage_store::ContextPair> =
+        serde_json::from_str(value).map_err(|_| "Invalid paired filter array")?;
+    if items.len() > 100
+        || items.iter().any(|item| {
+            item.provider.trim().is_empty()
+                || item.value.trim().is_empty()
+                || item.provider.len() > 4096
+                || item.value.len() > 4096
+        })
+    {
+        return Err("Invalid paired filter array".to_string());
+    }
+    Ok(items)
+}
+
+async fn context_filter_options_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<ContextFilterOptionsQuery>,
+) -> Response {
+    if let Some(response) = require_admin_session_json(&state, &headers) {
+        return response;
+    }
+    let (providers, account_options, api_key_ids) = match (
+        parse_context_strings(query.providers.as_deref()),
+        parse_context_pairs(query.account_options.as_deref()),
+        parse_context_strings(query.api_key_ids.as_deref()),
+    ) {
+        (Ok(providers), Ok(account_options), Ok(api_key_ids)) => {
+            (providers, account_options, api_key_ids)
+        }
+        _ => return (StatusCode::BAD_REQUEST, "Invalid context filter array").into_response(),
+    };
+    let filters = usage_store::ContextOptionFilters {
+        provider: query.provider,
+        account_key: query.account_key,
+        api_key_id: query.api_key_id,
+        providers,
+        account_options,
+        api_key_ids,
+    };
+    let cfg = state.cfg.clone();
+    match tokio::task::spawn_blocking(move || usage_store::context_filter_options(&cfg, &filters))
+        .await
+    {
+        Ok(Ok(options)) => axum::Json(options).into_response(),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Unable to load usage filter options",
+        )
+            .into_response(),
+    }
 }
 
 fn default_context_hours() -> u64 {
@@ -16302,38 +16511,61 @@ async fn context_history_route(
     if let Some(response) = require_admin_session_json(&state, &headers) {
         return response;
     }
-    let hours = query.hours.max(1).min(720);
+    let now = chrono::Utc::now();
+    let (cutoff, end) = match (&query.start_at, &query.end_at) {
+        (None, None) => (now - chrono::Duration::hours(query.hours.clamp(1, 720) as i64), now),
+        (Some(start), Some(end)) => match (chrono::DateTime::parse_from_rfc3339(start), chrono::DateTime::parse_from_rfc3339(end)) {
+            (Ok(start), Ok(end)) if end > start && end.signed_duration_since(start) <= chrono::Duration::hours(720) => (start.with_timezone(&chrono::Utc), end.with_timezone(&chrono::Utc)),
+            _ => return (StatusCode::BAD_REQUEST, "Invalid date range: use RFC3339 dates, with end after start and a maximum of 720 hours").into_response(),
+        },
+        _ => return (StatusCode::BAD_REQUEST, "Both start_at and end_at are required").into_response(),
+    };
+    let hours = ((end.signed_duration_since(cutoff).num_seconds() + 3599) / 3600).max(1) as u64;
     let requested_bucket_minutes = query.bucket_minutes.max(1).min(60);
     let max_buckets = 720;
-    let minimum_bucket_minutes = ((hours * 60) + max_buckets - 1) / max_buckets;
-    let bucket_minutes = requested_bucket_minutes.max(minimum_bucket_minutes).min(60);
+    let minimum_bucket_minutes = ((hours * 60) + max_buckets - 2) / (max_buckets - 1);
+    let bucket_minutes = requested_bucket_minutes.max(minimum_bucket_minutes);
     let account_filter = query
         .account_key
         .as_deref()
         .map(str::trim)
         .filter(|v| !v.is_empty());
     let per_model = query.per_model;
+    let (providers, account_options, api_key_ids, model_options) = match (
+        parse_context_strings(query.providers.as_deref()),
+        parse_context_pairs(query.account_options.as_deref()),
+        parse_context_strings(query.api_key_ids.as_deref()),
+        parse_context_pairs(query.model_options.as_deref()),
+    ) {
+        (Ok(providers), Ok(account_options), Ok(api_key_ids), Ok(model_options)) => {
+            (providers, account_options, api_key_ids, model_options)
+        }
+        _ => return (StatusCode::BAD_REQUEST, "Invalid context filter array").into_response(),
+    };
 
     let bucket_secs = bucket_minutes * 60;
-    let cutoff = chrono::Utc::now() - chrono::Duration::hours(hours as i64);
-    let cutoff_str = cutoff.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let cutoff_str = cutoff.to_rfc3339();
     let requested_start_ts = (cutoff.timestamp() / bucket_secs as i64) * bucket_secs as i64;
-    let end_bucket_ts = (chrono::Utc::now().timestamp() / bucket_secs as i64) * bucket_secs as i64;
+    let end_bucket_ts = (end.timestamp() / bucket_secs as i64) * bucket_secs as i64;
     let requested_buckets =
         ((end_bucket_ts - requested_start_ts) / bucket_secs as i64 + 1).max(1) as usize;
     let num_buckets = requested_buckets.min(max_buckets as usize);
     let start_ts = end_bucket_ts - (num_buckets.saturating_sub(1) as i64 * bucket_secs as i64);
 
     let cfg = state.cfg.clone();
-    let account_filter_for_query = account_filter.map(str::to_string);
+    let filters = usage_store::ContextFilters {
+        account_key: account_filter.map(str::to_string),
+        provider: query.provider.filter(|v| !v.trim().is_empty()),
+        api_key_id: query.api_key_id.filter(|v| !v.trim().is_empty()),
+        model: query.model.filter(|v| !v.trim().is_empty()),
+        providers,
+        account_options,
+        api_key_ids,
+        model_options,
+        end: Some(end.to_rfc3339()),
+    };
     let aggregate = tokio::task::spawn_blocking(move || {
-        usage_store::aggregate_context(
-            &cfg,
-            &cutoff_str,
-            bucket_secs,
-            account_filter_for_query.as_deref(),
-            per_model,
-        )
+        usage_store::aggregate_context(&cfg, &cutoff_str, bucket_secs, &filters, per_model)
     })
     .await;
     let rows = match aggregate {
@@ -16362,6 +16594,7 @@ async fn context_history_route(
     if rows.is_empty() {
         return axum::Json(serde_json::json!({
             "labels": [],
+            "timestamps": [],
             "buckets": [],
             "models": {},
             "hours": hours,
@@ -16371,6 +16604,7 @@ async fn context_history_route(
     }
 
     let mut labels = Vec::with_capacity(num_buckets);
+    let mut timestamps = Vec::with_capacity(num_buckets);
     let label_format = if hours > 48 {
         "%b %-d, %Y, %H:%M:%S"
     } else {
@@ -16381,6 +16615,7 @@ async fn context_history_route(
         let dt = chrono::DateTime::from_timestamp(bucket_start, 0)
             .unwrap_or(chrono::DateTime::UNIX_EPOCH);
         labels.push(dt.format(label_format).to_string());
+        timestamps.push(bucket_start);
     }
 
     if per_model {
@@ -16406,6 +16641,7 @@ async fn context_history_route(
 
         return axum::Json(serde_json::json!({
             "labels": labels,
+            "timestamps": timestamps,
             "models": model_data,
             "hours": hours,
             "bucket_minutes": bucket_minutes
@@ -16442,6 +16678,7 @@ async fn context_history_route(
 
     axum::Json(serde_json::json!({
         "labels": labels,
+        "timestamps": timestamps,
         "buckets": buckets,
         "hours": hours,
         "bucket_minutes": bucket_minutes
@@ -27468,6 +27705,14 @@ fn codex_provider_model_metadata(
             true,
         ));
         models.push(codex_provider_model(
+            "min:MiniMax-M3.1-Flash",
+            "MiniMax M3.1 Flash",
+            "Fast MiniMax model routed through the configured MiniMax account.",
+            524_288,
+            true,
+            true,
+        ));
+        models.push(codex_provider_model(
             "min:MiniMax-M2.7",
             "MiniMax M2.7",
             "MiniMax model routed through the configured MiniMax account.",
@@ -27540,14 +27785,6 @@ fn codex_provider_model_metadata(
             "GLM 5.1",
             "GLM Coding Plan model routed through the configured Z.AI account.",
             256_000,
-            true,
-            true,
-        ));
-        models.push(codex_provider_model(
-            "min:MiniMax-M3.1-Flash",
-            "MiniMax M3.1 Flash",
-            "Fast MiniMax model routed through the configured MiniMax account.",
-            524_288,
             true,
             true,
         ));

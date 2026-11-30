@@ -278,6 +278,8 @@ test('periodic dashboard refresh updates open settings quota balances', async ()
   context.refreshDashboardSnapshot=async()=>({});
   context.renderDashboardSnapshot=()=>{};
   context.refreshContextChart=()=>{};
+  context.loadContextFilterOptions=()=>{};
+  context.loadContextFilterKeyLabels=()=>{};
   context.refreshCustomModels=()=>{};
   const intervals=[];
   context.setInterval=(callback,delay)=>intervals.push({callback,delay});

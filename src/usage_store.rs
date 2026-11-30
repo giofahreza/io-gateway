@@ -1,4 +1,6 @@
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{
+    params, params_from_iter, types::Value, Connection, OptionalExtension, TransactionBehavior,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -8,6 +10,12 @@ use std::{
 
 const HISTORY_DB_FILE: &str = "gateway-usage-history.sqlite3";
 const LEGACY_HISTORY_FILE: &str = "gateway-usage-history.jsonl";
+
+/// Complete history migrations before the gateway accepts requests so a
+/// large index build cannot race the persistence worker's bounded writes.
+pub(crate) fn initialize(cfg: &crate::Config) -> Result<(), String> {
+    open_connection(cfg).map(|_| ())
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct UsageHistoryEntry {
@@ -271,61 +279,266 @@ pub fn summarize_filtered(
         .map_err(|err| err.to_string())
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ContextPair {
+    pub provider: String,
+    pub value: String,
+}
+
+#[derive(Default)]
+pub struct ContextFilters {
+    // Singular fields remain supported for existing API clients.
+    pub account_key: Option<String>,
+    pub provider: Option<String>,
+    pub api_key_id: Option<String>,
+    pub model: Option<String>,
+    pub providers: Vec<String>,
+    pub account_options: Vec<ContextPair>,
+    pub api_key_ids: Vec<String>,
+    pub model_options: Vec<ContextPair>,
+    pub end: Option<String>,
+}
+
+#[derive(Default)]
+pub struct ContextOptionFilters {
+    pub provider: Option<String>,
+    pub account_key: Option<String>,
+    pub api_key_id: Option<String>,
+    pub providers: Vec<String>,
+    pub account_options: Vec<ContextPair>,
+    pub api_key_ids: Vec<String>,
+}
+
+// Combinations are OR within a facet and AND across facets. A paired
+// account/model is always matched with its provider, even if names collide.
+fn add_context_values(
+    clauses: &mut Vec<String>,
+    values: &mut Vec<Value>,
+    column: &str,
+    selected: &[String],
+) {
+    if selected.is_empty() {
+        return;
+    }
+    clauses.push(format!(
+        "{column} IN ({})",
+        vec!["?"; selected.len()].join(",")
+    ));
+    values.extend(selected.iter().cloned().map(Value::Text));
+}
+
+fn add_context_pairs(
+    clauses: &mut Vec<String>,
+    values: &mut Vec<Value>,
+    column: &str,
+    selected: &[ContextPair],
+) {
+    if selected.is_empty() {
+        return;
+    }
+    clauses.push(format!(
+        "({})",
+        vec![format!("(provider = ? AND {column} = ?)"); selected.len()].join(" OR ")
+    ));
+    for pair in selected {
+        values.push(Value::Text(pair.provider.clone()));
+        values.push(Value::Text(pair.value.clone()));
+    }
+}
+
+fn add_context_single(
+    clauses: &mut Vec<String>,
+    values: &mut Vec<Value>,
+    column: &str,
+    value: Option<&str>,
+) {
+    if let Some(value) = normalized_filter(value) {
+        clauses.push(format!("{column} = ?"));
+        values.push(Value::Text(value.to_string()));
+    }
+}
+
+pub fn context_filter_options(
+    cfg: &crate::Config,
+    filters: &ContextOptionFilters,
+) -> Result<serde_json::Value, String> {
+    let connection = open_connection(cfg)?;
+    let mut options = serde_json::Map::new();
+    for column in ["provider", "account_key", "api_key_id", "model"] {
+        let paired = column == "account_key" || column == "model";
+        let select = if paired {
+            format!("provider, {column}")
+        } else {
+            column.to_string()
+        };
+        let mut clauses = vec![
+            "success = 1".to_string(),
+            format!("{column} IS NOT NULL AND trim({column}) <> ''"),
+        ];
+        let mut values = Vec::new();
+        // Keep a facet's own options switchable while constraining its children.
+        if column != "api_key_id" {
+            add_context_single(
+                &mut clauses,
+                &mut values,
+                "api_key_id",
+                filters.api_key_id.as_deref(),
+            );
+            add_context_values(
+                &mut clauses,
+                &mut values,
+                "api_key_id",
+                &filters.api_key_ids,
+            );
+        }
+        if paired {
+            add_context_single(
+                &mut clauses,
+                &mut values,
+                "provider",
+                filters.provider.as_deref(),
+            );
+            add_context_values(&mut clauses, &mut values, "provider", &filters.providers);
+        }
+        if column == "model" {
+            add_context_single(
+                &mut clauses,
+                &mut values,
+                "account_key",
+                filters.account_key.as_deref(),
+            );
+            add_context_pairs(
+                &mut clauses,
+                &mut values,
+                "account_key",
+                &filters.account_options,
+            );
+        }
+        let sql = format!(
+            "SELECT DISTINCT {select} FROM usage_history INDEXED BY idx_usage_context_facets WHERE {} ORDER BY {select} LIMIT 5000",
+            clauses.join(" AND ")
+        );
+        let mut statement = connection.prepare(&sql).map_err(|e| e.to_string())?;
+        if paired {
+            let pairs = statement.query_map(params_from_iter(values.iter()), |row| {
+                Ok(serde_json::json!({"provider": row.get::<_, String>(0)?, "value": row.get::<_, String>(1)?}))
+            }).map_err(|e| e.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+            let plain = pairs
+                .iter()
+                .filter_map(|pair| pair["value"].as_str())
+                .collect::<std::collections::BTreeSet<_>>();
+            options.insert(column.to_string(), serde_json::json!(plain));
+            options.insert(format!("{column}_options"), serde_json::json!(pairs));
+        } else {
+            let items = statement
+                .query_map(params_from_iter(values.iter()), |row| {
+                    row.get::<_, String>(0)
+                })
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            options.insert(column.to_string(), serde_json::json!(items));
+        }
+    }
+    Ok(serde_json::Value::Object(options))
+}
+
 pub fn aggregate_context(
     cfg: &crate::Config,
     cutoff: &str,
     bucket_seconds: u64,
-    account_key: Option<&str>,
+    filters: &ContextFilters,
     per_model: bool,
 ) -> Result<Vec<ContextAggregateRow>, String> {
     let connection = open_connection(cfg)?;
+    // Coarse indexed bounds include timestamps stored with UTC offsets;
+    // julianday then checks the exact requested instants.
+    let coarse_start = (chrono::DateTime::parse_from_rfc3339(cutoff)
+        .map_err(|e| e.to_string())?
+        .with_timezone(&chrono::Utc)
+        - chrono::Duration::days(1))
+    .to_rfc3339();
+    let coarse_end = filters
+        .end
+        .as_deref()
+        .map(|value| {
+            chrono::DateTime::parse_from_rfc3339(value)
+                .map(|date| {
+                    (date.with_timezone(&chrono::Utc) + chrono::Duration::days(1)).to_rfc3339()
+                })
+                .map_err(|e| e.to_string())
+        })
+        .transpose()?;
     let model_expression = if per_model {
         "COALESCE(NULLIF(trim(model), ''), 'unknown')"
     } else {
         "NULL"
     };
-    let account_clause = if account_key.is_some() {
-        " AND account_key = ?3"
-    } else {
-        ""
-    };
     let model_group = if per_model { ", model_key" } else { "" };
+    let mut clauses = vec![
+        "success = 1".to_string(),
+        "recorded_at >= ?".to_string(),
+        "julianday(recorded_at) >= julianday(?)".to_string(),
+    ];
+    let mut values = vec![
+        Value::Integer(bucket_seconds.max(1) as i64),
+        Value::Text(coarse_start),
+        Value::Text(cutoff.to_string()),
+    ];
+    if let (Some(coarse_end), Some(end)) = (coarse_end, filters.end.as_ref()) {
+        clauses.push("recorded_at <= ?".to_string());
+        clauses.push("julianday(recorded_at) <= julianday(?)".to_string());
+        values.push(Value::Text(coarse_end));
+        values.push(Value::Text(end.clone()));
+    }
+    for (column, value) in [
+        ("account_key", filters.account_key.as_deref()),
+        ("provider", filters.provider.as_deref()),
+        ("api_key_id", filters.api_key_id.as_deref()),
+        ("model", filters.model.as_deref()),
+    ] {
+        add_context_single(&mut clauses, &mut values, column, value);
+    }
+    add_context_values(&mut clauses, &mut values, "provider", &filters.providers);
+    add_context_pairs(
+        &mut clauses,
+        &mut values,
+        "account_key",
+        &filters.account_options,
+    );
+    add_context_values(
+        &mut clauses,
+        &mut values,
+        "api_key_id",
+        &filters.api_key_ids,
+    );
+    add_context_pairs(&mut clauses, &mut values, "model", &filters.model_options);
     let sql = format!(
         "SELECT (unixepoch(recorded_at) / ?1) * ?1 AS bucket_start,
                 {model_expression} AS model_key,
                 SUM(input_tokens), SUM(output_tokens), SUM(total_tokens),
                 SUM(cache_tokens), SUM(reasoning_tokens), COUNT(*)
-         FROM usage_history
-         WHERE success = 1 AND recorded_at >= ?2{account_clause}
-         GROUP BY bucket_start{model_group}
-         ORDER BY bucket_start{model_group}"
+         FROM usage_history INDEXED BY idx_usage_context_time
+         WHERE {} GROUP BY bucket_start{model_group} ORDER BY bucket_start{model_group}",
+        clauses.join(" AND ")
     );
     let mut statement = connection.prepare(&sql).map_err(|err| err.to_string())?;
-    let map_row = |row: &rusqlite::Row<'_>| {
-        Ok(ContextAggregateRow {
-            bucket_start: row.get(0)?,
-            model: row.get(1)?,
-            input_tokens: row.get(2)?,
-            output_tokens: row.get(3)?,
-            total_tokens: row.get(4)?,
-            cache_tokens: row.get(5)?,
-            reasoning_tokens: row.get(6)?,
-            request_count: row.get(7)?,
+    let rows = statement
+        .query_map(params_from_iter(values.iter()), |row| {
+            Ok(ContextAggregateRow {
+                bucket_start: row.get(0)?,
+                model: row.get(1)?,
+                input_tokens: row.get(2)?,
+                output_tokens: row.get(3)?,
+                total_tokens: row.get(4)?,
+                cache_tokens: row.get(5)?,
+                reasoning_tokens: row.get(6)?,
+                request_count: row.get(7)?,
+            })
         })
-    };
-    let rows = if let Some(account_key) = account_key {
-        statement
-            .query_map(params![bucket_seconds.max(1), cutoff, account_key], map_row)
-            .map_err(|err| err.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|err| err.to_string())?
-    } else {
-        statement
-            .query_map(params![bucket_seconds.max(1), cutoff], map_row)
-            .map_err(|err| err.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|err| err.to_string())?
-    };
+        .map_err(|err| err.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| err.to_string())?;
     Ok(rows)
 }
 
@@ -464,6 +677,18 @@ fn open_connection(cfg: &crate::Config) -> Result<Connection, String> {
         )
         .map_err(|err| err.to_string())?;
     ensure_optional_columns(&connection)?;
+    // History rows can contain very large raw provider payloads. Keep the
+    // dashboard's facets and time buckets entirely inside these indexes so
+    // filtered queries do not perform a random read for each matching row.
+    connection
+        .execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_usage_context_facets
+                ON usage_history(api_key_id, success, provider, account_key, model);
+             CREATE INDEX IF NOT EXISTS idx_usage_context_time
+                ON usage_history(success, recorded_at, provider, account_key, api_key_id, model,
+                                 input_tokens, output_tokens, total_tokens, cache_tokens, reasoning_tokens);",
+        )
+        .map_err(|err| err.to_string())?;
     import_legacy_jsonl_once(cfg, &mut connection)?;
     Ok(connection)
 }
@@ -823,13 +1048,193 @@ mod tests {
         )
         .unwrap();
 
-        let rows = aggregate_context(&cfg, "2026-01-01T00:00:00Z", 300, Some("a"), true).unwrap();
+        let rows = aggregate_context(
+            &cfg,
+            "2026-01-01T00:00:00Z",
+            300,
+            &ContextFilters {
+                account_key: Some("a".into()),
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].bucket_start, 1_767_225_600);
         assert_eq!(rows[0].model.as_deref(), Some("gpt-a"));
         assert_eq!(rows[0].request_count, 2);
         assert_eq!(rows[0].total_tokens, 30);
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn context_filters_intersect_and_respect_date_bounds() {
+        let dir = temp_dir();
+        let cfg = test_config(&dir);
+        let mut matching = entry("2026-01-01T00:05:00Z", "codex", "a", "gpt-a");
+        matching.api_key_id = Some("key-one".into());
+        let mut other = entry("2026-01-01T00:06:00Z", "gemini", "a", "gpt-a");
+        other.api_key_id = Some("key-one".into());
+        let mut failed = matching.clone();
+        failed.success = false;
+        failed.error = true;
+        let mut later = matching.clone();
+        later.recorded_at = "2026-01-01T00:11:00Z".into();
+        append_batch(&cfg, &[matching, other, failed, later]).unwrap();
+        let mut filters = ContextFilters {
+            provider: Some("codex".into()),
+            account_key: Some("a".into()),
+            api_key_id: Some("key-one".into()),
+            model: Some("gpt-a".into()),
+            end: Some("2026-01-01T00:10:00Z".into()),
+            ..Default::default()
+        };
+        let rows =
+            aggregate_context(&cfg, "2026-01-01T07:00:00+07:00", 300, &filters, false).unwrap();
+        assert_eq!(rows.iter().map(|row| row.request_count).sum::<u64>(), 1);
+        filters.api_key_id = Some("different".into());
+        assert!(
+            aggregate_context(&cfg, "2026-01-01T00:00:00Z", 300, &filters, false)
+                .unwrap()
+                .is_empty()
+        );
+        let options = context_filter_options(&cfg, &ContextOptionFilters::default()).unwrap();
+        assert!(options["provider"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("gemini")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn context_filter_options_follow_key_provider_and_account() {
+        let dir = temp_dir();
+        let cfg = test_config(&dir);
+        let mut codex_a = entry("2026-01-01T00:01:00Z", "codex", "shared", "common-model");
+        let mut codex_b = entry("2026-01-01T00:02:00Z", "codex", "other", "codex-model");
+        let mut gemini = entry("2026-01-01T00:03:00Z", "gemini", "shared", "common-model");
+        let mut minimax = entry("2026-01-01T00:04:00Z", "minimax", "third", "minimax-model");
+        let mut failed = entry("2026-01-01T00:05:00Z", "claude", "failed", "failed-model");
+        for row in [&mut codex_a, &mut codex_b, &mut gemini, &mut failed] {
+            row.api_key_id = Some("key-one".into());
+        }
+        minimax.api_key_id = Some("key-two".into());
+        failed.success = false;
+        append_batch(&cfg, &[codex_a, codex_b, gemini, minimax, failed]).unwrap();
+
+        let all = context_filter_options(&cfg, &ContextOptionFilters::default()).unwrap();
+        assert_eq!(
+            all["provider"],
+            serde_json::json!(["codex", "gemini", "minimax"])
+        );
+        assert_eq!(
+            all["model_options"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|item| item["value"] == "common-model")
+                .count(),
+            2
+        );
+        let mut filters = ContextOptionFilters {
+            api_key_id: Some("key-one".into()),
+            ..Default::default()
+        };
+        let key = context_filter_options(&cfg, &filters).unwrap();
+        assert_eq!(key["provider"], serde_json::json!(["codex", "gemini"]));
+        assert_eq!(key["api_key_id"], serde_json::json!(["key-one", "key-two"]));
+        assert!(!key["model"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("minimax-model")));
+        filters.provider = Some("codex".into());
+        let provider = context_filter_options(&cfg, &filters).unwrap();
+        assert_eq!(
+            provider["account_key"],
+            serde_json::json!(["other", "shared"])
+        );
+        assert!(provider["account_key_options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["provider"] == "codex"));
+        filters.account_key = Some("shared".into());
+        let account = context_filter_options(&cfg, &filters).unwrap();
+        assert_eq!(
+            account["model_options"],
+            serde_json::json!([{"provider":"codex","value":"common-model"}])
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn context_multiselect_keeps_provider_pairs_and_intersects_categories() {
+        let dir = temp_dir();
+        let cfg = test_config(&dir);
+        let mut a = entry("2026-01-01T00:01:00Z", "codex", "shared", "common");
+        let mut b = entry("2026-01-01T00:02:00Z", "gemini", "shared", "common");
+        let mut c = entry(
+            "2026-01-01T00:03:00Z",
+            "codex",
+            "other,account",
+            "other,model",
+        );
+        let mut d = entry(
+            "2026-01-01T00:04:00Z",
+            "gemini",
+            "other,account",
+            "other,model",
+        );
+        a.api_key_id = Some("key,one".into());
+        b.api_key_id = Some("key,one".into());
+        c.api_key_id = Some("key-two".into());
+        d.api_key_id = Some("key-two".into());
+        append_batch(&cfg, &[a, b, c, d]).unwrap();
+        let pair = |provider: &str, value: &str| ContextPair {
+            provider: provider.into(),
+            value: value.into(),
+        };
+        let mut filters = ContextFilters {
+            providers: vec!["codex".into(), "gemini".into()],
+            account_options: vec![pair("codex", "shared"), pair("gemini", "other,account")],
+            api_key_ids: vec!["key,one".into(), "key-two".into()],
+            model_options: vec![pair("codex", "common"), pair("gemini", "other,model")],
+            end: Some("2026-01-01T00:10:00Z".into()),
+            ..Default::default()
+        };
+        let count = |filters: &ContextFilters| {
+            aggregate_context(&cfg, "2026-01-01T00:00:00Z", 300, filters, false)
+                .unwrap()
+                .iter()
+                .map(|row| row.request_count)
+                .sum::<u64>()
+        };
+        assert_eq!(count(&filters), 2);
+        filters.api_key_ids = vec!["key,one".into()];
+        assert_eq!(count(&filters), 1);
+        filters.account_options = vec![pair("gemini", "shared")];
+        // The identically named Codex model must not match the Gemini row.
+        assert_eq!(count(&filters), 0);
+        filters.model_options = vec![pair("gemini", "common")];
+        assert_eq!(count(&filters), 1);
+        let options = context_filter_options(
+            &cfg,
+            &ContextOptionFilters {
+                providers: vec!["codex".into(), "gemini".into()],
+                account_options: vec![pair("codex", "shared"), pair("gemini", "other,account")],
+                api_key_ids: vec!["key,one".into(), "key-two".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            options["model_options"],
+            serde_json::json!([
+                {"provider":"codex", "value":"common"},
+                {"provider":"gemini", "value":"other,model"}
+            ])
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
