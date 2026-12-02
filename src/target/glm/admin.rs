@@ -186,11 +186,8 @@ async fn save_account(state: &crate::AppState, body: &Bytes) -> axum::response::
 
     super::accounts::reload_state(state);
 
-    // Probe the upstream balance endpoint for api_usage keys so the dashboard
-    // can show users immediately whether their saved key is a Z.AI billing
-    // credential (which exposes /api/finance/balance) or a chat-only key.
-    // Subscription (Coding Plan) accounts do not have a numeric balance to
-    // probe; we surface a plain "subscription" status for that.
+    // Probe the read-only PAYG billing endpoint for api_usage keys. Coding
+    // Plan usage is fetched separately when the account quota card refreshes.
     let balance_probe = probe_balance_after_save(state, &out, &account_type).await;
 
     let mut response = json!({
@@ -226,7 +223,8 @@ async fn probe_balance_after_save(
     if account_type == super::accounts::ACCOUNT_TYPE_SUBSCRIPTION {
         return Some(BalanceProbeResult {
             status: "subscription".to_string(),
-            message: "Coding Plan subscription; no numeric balance is exposed.".to_string(),
+            message: "Coding Plan accounts show quota usage; they do not have a PAYG balance."
+                .to_string(),
             balances: None,
         });
     }

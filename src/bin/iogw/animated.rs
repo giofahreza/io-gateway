@@ -897,9 +897,18 @@ impl Animation {
                 .iter()
                 .copied()
                 .find(|value| value.get("credits").is_some());
+            let balance_field = values.iter().copied().find_map(|value| {
+                super::provider_quota_summary::balance_fields(value)
+                    .into_iter()
+                    .find(|field| field.label == "Available balance")
+            });
             let credits = (["codex", "claude"].contains(&account.provider.as_str())
-                || credit_value.is_some())
+                || credit_value.is_some()
+                || balance_field.is_some())
             .then(|| {
+                if let Some(field) = balance_field.as_ref() {
+                    return clean(&field.value);
+                }
                 let value = credit_value.unwrap_or(&Value::Null);
                 super::provider_quota_summary::credit_fields(value)
                     .into_iter()
@@ -942,6 +951,7 @@ impl Animation {
                 limits,
                 resets,
                 credits,
+                credit_is_balance: balance_field.is_some(),
                 recent_until: record.1,
                 models: None,
                 model_selected: 0,
@@ -1005,6 +1015,7 @@ struct SceneAccount {
     limits: Vec<(String, Option<f64>)>,
     resets: Vec<Option<i64>>,
     credits: Option<String>,
+    credit_is_balance: bool,
     models: Option<Vec<(String, bool)>>,
     model_selected: usize,
 }
@@ -1266,6 +1277,7 @@ impl SceneAccount {
             limits: Vec::new(),
             resets: Vec::new(),
             credits: None,
+            credit_is_balance: false,
             models: Some(Vec::new()),
             model_selected: 0,
         }
@@ -1288,14 +1300,23 @@ impl SceneAccount {
         if let Some(models) = &self.models {
             return models.len().clamp(1, 4);
         }
-        self.limits.len().max(1).min(if all_limits { 4 } else { 2 })
-            + usize::from(all_limits && self.credits.is_some())
+        let limit_rows = if self.limits.is_empty() {
+            usize::from(!self.credit_is_balance)
+        } else {
+            self.limits.len().min(if all_limits { 4 } else { 2 }).max(1)
+        };
+        limit_rows + usize::from(all_limits && self.credits.is_some())
     }
 
     fn credit_line(&self, width: u16) -> String {
+        let label = if self.credit_is_balance {
+            "Balance"
+        } else {
+            "Credits"
+        };
         clipped(
             &format!(
-                "Credits {}",
+                "{label} {}",
                 self.credits.as_deref().unwrap_or("Not reported")
             ),
             width,
@@ -5394,6 +5415,7 @@ mod tests {
                     Some(chrono::Utc::now().timestamp() + 93600),
                 ],
                 credits: None,
+                credit_is_balance: false,
                 recent_until: Some(Instant::now() + Duration::from_secs(10)),
                 models: None,
                 model_selected: 0,
@@ -5980,6 +6002,48 @@ mod tests {
     }
 
     #[test]
+    fn glm_payg_balance_appears_in_all_limits_without_a_fake_quota_row() {
+        use super::super::{quota_rows_from_provider, AccountRow};
+        let selected = json!({
+            "key": "glm-payg-account",
+            "label": "GLM PAYG",
+            "account_type": "api_usage",
+            "balances": [{
+                "currency": "USD",
+                "total_balance": "69.90718829",
+                "granted_balance": "",
+                "topped_up_balance": ""
+            }]
+        });
+        let quota = json!({"accounts": [selected.clone()]});
+        let data = GatewayData {
+            accounts: vec![AccountRow {
+                provider: "glm".into(),
+                key: "glm-payg-account".into(),
+                label: "GLM PAYG".into(),
+                enabled: true,
+                ..Default::default()
+            }],
+            quotas: quota_rows_from_provider("glm", &quota),
+            snapshot: json!({
+                "accounts": [{"provider":"glm", "key":"glm-payg-account"}],
+                "quotas": {"glm": quota}
+            }),
+            ..Default::default()
+        };
+        let mut animation = Animation::new();
+        animation.pack = Some(Pack::parse(SOURCE).unwrap());
+        animation.observe(&data);
+
+        let account = &animation.scene[0];
+        assert_eq!(account.credits.as_deref(), Some("69.90718829 USD"));
+        assert!(account.credit_is_balance);
+        assert_eq!(account.quota_rows(false), 0);
+        assert_eq!(account.quota_rows(true), 1);
+        assert_eq!(account.credit_line(60), "Balance 69.90718829 USD");
+    }
+
+    #[test]
     fn all_limits_shows_both_account_credits_in_every_theme_and_compact_layout() {
         let mut accounts = sample_accounts(2);
         accounts[0].credits = Some("8.25".into());
@@ -6112,6 +6176,7 @@ mod tests {
             model_selected: 0,
             resets: vec![],
             credits: None,
+            credit_is_balance: false,
             limits: (0..10)
                 .map(|index| (format!("Window {index}"), Some(index as f64)))
                 .collect(),
@@ -6398,6 +6463,7 @@ mod tests {
                 limits: vec![],
                 resets: vec![],
                 credits: None,
+                credit_is_balance: false,
                 models: None,
                 model_selected: 0,
             })

@@ -18,6 +18,9 @@ pub struct QuotaSummary {
     pub account_type: String,
     pub status_msg: String,
     pub available_models: Vec<ModelInfo>,
+    /// Coding Plan usage windows. Empty for pay-as-you-go accounts.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub limits: Vec<QuotaLimit>,
     /// Balance entries reported by Z.AI for `api_usage` keys (pay-as-you-go).
     /// Empty for `subscription` keys.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -27,6 +30,25 @@ pub struct QuotaSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub balance_note: Option<String>,
     pub raw: Value,
+}
+
+#[derive(Default, Clone, Debug, Serialize)]
+pub struct QuotaLimit {
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub used_percent: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remaining_percent: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reset_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reset_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub used_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remaining_text: Option<String>,
 }
 
 #[derive(Default, Clone, Debug, Serialize)]
@@ -73,35 +95,43 @@ pub async fn get_quota_summaries(state: &crate::AppState) -> Vec<Value> {
         };
 
         if let Some(err) = entry.error {
-            results.push(json!({
-                "label": account.label,
-                "file_name": account.file_name.clone().unwrap_or_default(),
-                "account_type": account.normalized_account_type(),
-                "error": err
-            }));
-        } else {
-            let mut payload = json!({
-                "label": entry.summary.label,
-                "file_name": entry.summary.file_name,
-                "account_type": entry.summary.account_type,
-                "status_msg": entry.summary.status_msg,
-                "available_models": entry.summary.available_models,
-                "balances": entry.summary.balances,
-                "raw": entry.summary.raw,
-            });
-            if let Some(note) = entry.summary.balance_note.as_ref() {
-                if let serde_json::Value::Object(map) = &mut payload {
-                    map.insert(
-                        "balance_note".to_string(),
-                        serde_json::Value::String(note.clone()),
-                    );
-                }
+            // A model-catalog failure must not hide a successful balance or
+            // Coding Plan quota fetch. Keep all usable account data visible
+            // and let the dashboard place this diagnostic under Attention
+            // needed.
+            let mut payload = summary_json(&entry.summary);
+            if let serde_json::Value::Object(map) = &mut payload {
+                map.insert("error".to_string(), serde_json::Value::String(err));
             }
             results.push(payload);
+        } else {
+            results.push(summary_json(&entry.summary));
         }
     }
 
     results
+}
+
+fn summary_json(summary: &QuotaSummary) -> Value {
+    let mut payload = json!({
+        "label": summary.label,
+        "file_name": summary.file_name,
+        "account_type": summary.account_type,
+        "status_msg": summary.status_msg,
+        "available_models": summary.available_models,
+        "balances": summary.balances,
+        "limits": summary.limits,
+        "raw": summary.raw,
+    });
+    if let Some(note) = summary.balance_note.as_ref() {
+        if let serde_json::Value::Object(map) = &mut payload {
+            map.insert(
+                "balance_note".to_string(),
+                serde_json::Value::String(note.clone()),
+            );
+        }
+    }
+    payload
 }
 
 fn cache_key(account: &super::accounts::GlmAccount) -> String {
@@ -122,40 +152,80 @@ async fn fetch_account_quota(
         Err(err) => (Vec::new(), Value::Null, Some(err)),
     };
 
-    let (balances, user_note, diagnostic) = if is_api_usage {
-        match fetch_balance(client, account).await {
-            Ok(BalanceResult::Found(entries)) => (entries, Some(BALANCE_NOTE_LIVE), None),
-            Ok(BalanceResult::NotAvailable {
-                user_note,
-                diagnostic,
-            }) => (Vec::new(), Some(user_note), Some(diagnostic)),
-            Err(_) => (Vec::new(), Some(BALANCE_NOTE_NO_PUBLIC_ENDPOINT), None),
+    let official_host = official_api_host(&account.openai_base_url());
+    let mut balances = Vec::new();
+    let mut limits = Vec::new();
+    let mut balance_note = None;
+    let status_msg;
+    let mut diagnostic = None;
+    let mut raw = raw;
+
+    if is_api_usage {
+        if official_host == Some("api.z.ai") {
+            match fetch_balance(client, account).await {
+                Ok(BalanceResult::Found(entries)) => {
+                    balances = entries;
+                    status_msg = BALANCE_NOTE_LIVE.to_string();
+                }
+                Ok(BalanceResult::NotAvailable {
+                    user_note,
+                    diagnostic: why,
+                }) => {
+                    balance_note = Some(user_note.to_string());
+                    status_msg = user_note.to_string();
+                    diagnostic = Some(why);
+                }
+                Err(why) => {
+                    balance_note = Some(BALANCE_NOTE_NO_PUBLIC_ENDPOINT.to_string());
+                    status_msg = BALANCE_NOTE_NO_PUBLIC_ENDPOINT.to_string();
+                    diagnostic = Some(why);
+                }
+            }
+        } else if official_host.is_some() {
+            balance_note = Some(BALANCE_NOTE_LEGACY_BALANCE_UNAVAILABLE.to_string());
+            status_msg = BALANCE_NOTE_LEGACY_BALANCE_UNAVAILABLE.to_string();
+        } else {
+            balance_note = Some(BALANCE_NOTE_CUSTOM_ENDPOINT.to_string());
+            status_msg = BALANCE_NOTE_CUSTOM_ENDPOINT.to_string();
+        }
+    } else if let Some(host) = official_host {
+        match fetch_coding_plan_quota(client, account, host).await {
+            Ok(PlanQuotaResult::Found {
+                plan,
+                entries,
+                raw: plan_raw,
+            }) => {
+                limits = entries;
+                status_msg = plan
+                    .map(|level| format!("{level} Coding Plan usage from Z.AI"))
+                    .unwrap_or_else(|| "Coding Plan usage from Z.AI".to_string());
+                raw = attach_raw(raw, "coding_plan_quota", plan_raw);
+            }
+            Ok(PlanQuotaResult::NotAvailable {
+                note,
+                diagnostic: why,
+            }) => {
+                status_msg = note;
+                diagnostic = Some(why);
+            }
+            Err(why) => {
+                status_msg = BALANCE_NOTE_PLAN_QUOTA_UNAVAILABLE.to_string();
+                diagnostic = Some(why);
+            }
         }
     } else {
-        (Vec::new(), Some(BALANCE_NOTE_SUBSCRIPTION), None)
-    };
-
-    // The dashboard surfaces only `user_note` (clean, actionable copy).
-    // The detailed probe reason lands in the raw payload for operators.
-    let status_msg = match balances.is_empty() {
-        false => "Live balance from Z.AI billing endpoint".to_string(),
-        true => user_note
-            .unwrap_or(BALANCE_NOTE_NO_PUBLIC_ENDPOINT)
-            .to_string(),
-    };
+        status_msg = BALANCE_NOTE_CUSTOM_ENDPOINT.to_string();
+    }
 
     let summary = QuotaSummary {
         label: account.label.clone(),
         file_name: account.file_name.clone().unwrap_or_default(),
         account_type: account.normalized_account_type(),
-        status_msg,
+        status_msg: status_msg.clone(),
         available_models: models,
+        limits,
         balances,
-        balance_note: if is_api_usage {
-            user_note.map(str::to_string)
-        } else {
-            None
-        },
+        balance_note,
         raw: enrich_raw_with_balance_diagnostic(raw, account, diagnostic.as_deref()),
     };
 
@@ -191,7 +261,9 @@ async fn fetch_models(
     if !status.is_success() {
         return Err(format!(
             "GLM models at {} returned {}: {}",
-            url, status, text
+            url,
+            status,
+            truncate(&text, 240)
         ));
     }
     let raw: Value =
@@ -210,175 +282,328 @@ fn models_url(base_url: &str) -> String {
     format!("{}/models", base)
 }
 
-/// Outcome of attempting to fetch a Z.AI `api_usage` balance.
-///
-/// `api_usage` keys on Z.AI do not currently expose a public balance endpoint on
-/// `api.z.ai` — the Spring proxy returns `{"success":false,"msg":"404 NOT_FOUND"}`
-/// for every `/api/finance/...` path we probe with a Bearer token. We surface a
-/// precise reason on the dashboard card so it is obvious whether the gateway
-/// reached Z.AI and got rejected, or whether the endpoint exists but returned
-/// no balance data.
+/// Outcome of attempting to fetch a Z.AI PAYG balance.
 pub enum BalanceResult {
     Found(Vec<BalanceEntry>),
-    /// Z.AI does not currently expose a public balance endpoint reachable
-    /// with this account's Bearer API key. The static str is the
-    /// user-facing copy; the String is the diagnostic reason kept for the
-    /// raw payload (operator-only).
+    /// The static str is user-facing copy; the diagnostic stays in the
+    /// admin-only raw payload for troubleshooting.
     NotAvailable {
         user_note: &'static str,
         diagnostic: String,
     },
 }
 
-/// User-facing copy for the dashboard when balance IS available live.
+/// User-facing copy for the dashboard when balance is available.
 const BALANCE_NOTE_LIVE: &str = "Live balance from Z.AI billing endpoint";
 
-const BALANCE_PATHS: &[&str] = &[
-    "/api/finance/balance",
-    "/api/account/balance",
-    "/api/billing/balance",
-    "/api/balance",
-];
-
-/// User-facing copy for the dashboard when no balance endpoint is reachable.
-/// User-facing copy for subscription (Coding Plan) accounts that have no
-/// numeric balance to display.
-const BALANCE_NOTE_SUBSCRIPTION: &str =
-    "This GLM Coding Plan subscription does not draw from a numeric balance;      check Z.AI's coding plan dashboard for usage detail.";
-
 const BALANCE_NOTE_NO_PUBLIC_ENDPOINT: &str =
-    "Z.AI does not currently expose a public balance endpoint for this API key.      Check the Z.AI account dashboard for live usage and remaining credits; this      card surfaces only the live model catalog and gateway-recorded usage.";
+    "Z.AI did not report an available balance for this API key. Check the account's Z.AI billing page.";
+const BALANCE_NOTE_LEGACY_BALANCE_UNAVAILABLE: &str =
+    "Live PAYG balance is currently available only for api.z.ai accounts.";
+const BALANCE_NOTE_CUSTOM_ENDPOINT: &str =
+    "Z.AI balance and Coding Plan quota are not queried for custom API hosts.";
+const BALANCE_NOTE_PLAN_QUOTA_UNAVAILABLE: &str =
+    "Z.AI did not report Coding Plan quota for this account.";
+const BALANCE_NOTE_PLAN_NOT_FOUND: &str =
+    "No active GLM Coding Plan quota was reported for this account.";
+
+const RESET_PACKAGE_PATH: &str = "/api/biz/customer-package-reset/list?targetType=PERSONAL";
+const PAYG_BALANCE_PATH: &str = "/api/platform-charge-zai/business/accountBalance";
+const CODING_PLAN_QUOTA_PATH: &str = "/api/monitor/usage/quota/limit";
+
+#[derive(Debug)]
+enum PlanQuotaResult {
+    Found {
+        plan: Option<String>,
+        entries: Vec<QuotaLimit>,
+        raw: Value,
+    },
+    NotAvailable {
+        note: String,
+        diagnostic: String,
+    },
+}
 
 pub async fn fetch_balance(
     client: &reqwest::Client,
     account: &super::accounts::GlmAccount,
 ) -> Result<BalanceResult, String> {
-    // Derive candidate host list from the chat base URL. Default `api.z.ai` is
-    // what `api_usage` keys ship with; legacy `open.bigmodel.cn` is accepted as
-    // a fallback for older credentials.
-    let mut hosts: Vec<String> = Vec::new();
-    let configured_base = account.openai_base_url();
-    if let Some(host) = primary_host(&configured_base) {
-        hosts.push(host);
+    // Keep this second check even though the summary fetcher also checks the
+    // host. Credentials must never be forwarded to a user-configured endpoint.
+    if official_api_host(&account.openai_base_url()) != Some("api.z.ai") {
+        return Ok(BalanceResult::NotAvailable {
+            user_note: BALANCE_NOTE_CUSTOM_ENDPOINT,
+            diagnostic: "PAYG balance probe skipped for a non api.z.ai host".to_string(),
+        });
     }
-    hosts.push("z.ai".to_string());
-    hosts.push("open.bigmodel.cn".to_string());
-    hosts.dedup();
 
-    // Tracks the most recent diagnostic for the dashboard's raw payload so
-    // operators can still trace which path failed. We never surface this in
-    // the user-facing copy.
-    let mut diagnostic: Option<String> = None;
-    let mut auth_failure = false;
-    let mut transport_failure = false;
+    let origin = "https://api.z.ai";
+    let package_url = format!("{origin}{RESET_PACKAGE_PATH}");
+    let package = match vendor_get_json(client, &package_url, &account.api_key).await {
+        Ok(value) => value,
+        Err(err) => {
+            return Ok(BalanceResult::NotAvailable {
+                user_note: BALANCE_NOTE_NO_PUBLIC_ENDPOINT,
+                diagnostic: err,
+            });
+        }
+    };
+    if let Some(message) = upstream_error(&package) {
+        return Ok(BalanceResult::NotAvailable {
+            user_note: BALANCE_NOTE_NO_PUBLIC_ENDPOINT,
+            diagnostic: format!("customer package lookup failed: {message}"),
+        });
+    }
+    let Some(customer_id) = find_customer_id(&package) else {
+        return Ok(BalanceResult::NotAvailable {
+            user_note: BALANCE_NOTE_NO_PUBLIC_ENDPOINT,
+            diagnostic: "customer package lookup did not include customerId".to_string(),
+        });
+    };
 
-    for host in &hosts {
-        for path in BALANCE_PATHS {
-            let url = format!("https://{}{}", host, path);
-            let resp = match client
-                .get(&url)
-                .header(
-                    "Authorization",
-                    format!("Bearer {}", account.api_key.trim()),
-                )
-                .header("Accept", "application/json")
-                .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
-                .send()
-                .await
-            {
-                Ok(resp) => resp,
-                Err(_err) => {
-                    diagnostic = Some(format!("request to {} failed", url));
-                    transport_failure = true;
-                    continue;
-                }
-            };
-            let status = resp.status();
-            if status == reqwest::StatusCode::NOT_FOUND {
-                diagnostic = Some(format!("{} returned 404", url));
-                continue;
-            }
-            if status == reqwest::StatusCode::UNAUTHORIZED
-                || status == reqwest::StatusCode::FORBIDDEN
-            {
-                diagnostic = Some(format!("{} rejected the key ({})", url, status));
-                auth_failure = true;
-                continue;
-            }
-            let text = match resp.text().await {
-                Ok(text) => text,
-                Err(_err) => {
-                    diagnostic = Some(format!("{} body read failed", url));
-                    transport_failure = true;
-                    continue;
-                }
-            };
-            if !status.is_success() {
-                diagnostic = Some(format!(
-                    "{} returned {}: {}",
-                    url,
-                    status,
-                    truncate(&text, 120)
-                ));
-                continue;
-            }
-            let value: Value = match serde_json::from_str(&text) {
-                Ok(value) => value,
-                Err(_err) => {
-                    diagnostic = Some(format!("{} returned invalid JSON", url));
-                    continue;
-                }
-            };
-            // Spring gateway sometimes wraps 404 in a 200 with
-            // {"success":false,"msg":"404 NOT_FOUND"}; treat that as missing.
-            if looks_like_zai_not_found(&value) {
-                diagnostic = Some(format!("{} reached Z.AI but reported 404 NOT_FOUND", url));
-                continue;
-            }
-            let entries = parse_balance_response(&value);
-            if entries.is_empty() {
-                diagnostic = Some(format!(
-                    "{} returned 200 but no balance entries could be parsed ({} bytes)",
-                    url,
-                    text.len()
-                ));
-                continue;
-            }
-            return Ok(BalanceResult::Found(entries));
+    let balance_url = format!("{origin}{PAYG_BALANCE_PATH}");
+    let balance = match vendor_post_json(
+        client,
+        &balance_url,
+        &account.api_key,
+        json!({"customerId": customer_id}),
+    )
+    .await
+    {
+        Ok(value) => value,
+        Err(err) => {
+            return Ok(BalanceResult::NotAvailable {
+                user_note: BALANCE_NOTE_NO_PUBLIC_ENDPOINT,
+                diagnostic: err,
+            });
+        }
+    };
+    if let Some(message) = upstream_error(&balance) {
+        return Ok(BalanceResult::NotAvailable {
+            user_note: BALANCE_NOTE_NO_PUBLIC_ENDPOINT,
+            diagnostic: format!("billing balance lookup failed: {message}"),
+        });
+    }
+    let mut entries = parse_balance_response(&balance);
+    for entry in &mut entries {
+        if entry.currency.is_empty() {
+            entry.currency = "USD".to_string();
         }
     }
-    let _ = (auth_failure, transport_failure);
-    let diagnostic_note = diagnostic.unwrap_or_else(|| {
-        "Z.AI balance endpoints did not respond with a recognized balance payload.".to_string()
-    });
-    Ok(BalanceResult::NotAvailable {
-        user_note: BALANCE_NOTE_NO_PUBLIC_ENDPOINT,
-        diagnostic: diagnostic_note,
+    if entries.is_empty() {
+        return Ok(BalanceResult::NotAvailable {
+            user_note: BALANCE_NOTE_NO_PUBLIC_ENDPOINT,
+            diagnostic: "billing endpoint returned no recognized balance fields".to_string(),
+        });
+    }
+    Ok(BalanceResult::Found(entries))
+}
+
+async fn fetch_coding_plan_quota(
+    client: &reqwest::Client,
+    account: &super::accounts::GlmAccount,
+    host: &str,
+) -> Result<PlanQuotaResult, String> {
+    if !matches!(host, "api.z.ai" | "open.bigmodel.cn") {
+        return Err("Coding Plan probe skipped for a non-allowlisted host".to_string());
+    }
+    let url = format!("https://{host}{CODING_PLAN_QUOTA_PATH}");
+    let value = vendor_get_json(client, &url, &account.api_key).await?;
+    if let Some(message) = upstream_error(&value) {
+        if coding_plan_not_found(&message) {
+            return Ok(PlanQuotaResult::NotAvailable {
+                note: BALANCE_NOTE_PLAN_NOT_FOUND.to_string(),
+                diagnostic: message,
+            });
+        }
+        return Ok(PlanQuotaResult::NotAvailable {
+            note: BALANCE_NOTE_PLAN_QUOTA_UNAVAILABLE.to_string(),
+            diagnostic: message,
+        });
+    }
+    let Some(data) = value.get("data").and_then(Value::as_object) else {
+        return Ok(PlanQuotaResult::NotAvailable {
+            note: BALANCE_NOTE_PLAN_QUOTA_UNAVAILABLE.to_string(),
+            diagnostic: "Coding Plan quota response did not contain a data object".to_string(),
+        });
+    };
+    let limits = data
+        .get("limits")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(parse_plan_limit)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if limits.is_empty() {
+        return Ok(PlanQuotaResult::NotAvailable {
+            note: BALANCE_NOTE_PLAN_QUOTA_UNAVAILABLE.to_string(),
+            diagnostic: "Coding Plan quota response did not contain recognized limits".to_string(),
+        });
+    }
+    Ok(PlanQuotaResult::Found {
+        plan: data
+            .get("level")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        entries: limits,
+        raw: value,
     })
 }
 
-fn looks_like_zai_not_found(value: &Value) -> bool {
-    let success = value.get("success").and_then(|v| v.as_bool());
-    if matches!(success, Some(false)) {
-        if let Some(msg) = value.get("msg").and_then(|v| v.as_str()) {
-            if msg.contains("404") || msg.to_ascii_lowercase().contains("not_found") {
-                return true;
-            }
-        }
-        if let Some(code) = value.get("code") {
-            if let Some(num) = code.as_u64() {
-                if num == 404 || num == 500 {
-                    return true;
-                }
-            }
-            if let Some(text) = code.as_str() {
-                if text == "500" || text == "404" {
-                    return true;
-                }
-            }
-        }
+async fn vendor_get_json(
+    client: &reqwest::Client,
+    url: &str,
+    api_key: &str,
+) -> Result<Value, String> {
+    let response = client
+        .get(url)
+        .header("Authorization", format!("Bearer {}", api_key.trim()))
+        .header("Accept", "application/json")
+        .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
+        .send()
+        .await
+        .map_err(|_| format!("request to {url} failed"))?;
+    parse_vendor_response(response, url).await
+}
+
+async fn vendor_post_json(
+    client: &reqwest::Client,
+    url: &str,
+    api_key: &str,
+    payload: Value,
+) -> Result<Value, String> {
+    let response = client
+        .post(url)
+        .header("Authorization", format!("Bearer {}", api_key.trim()))
+        .header("Accept", "application/json")
+        .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|_| format!("request to {url} failed"))?;
+    parse_vendor_response(response, url).await
+}
+
+async fn parse_vendor_response(response: reqwest::Response, url: &str) -> Result<Value, String> {
+    let status = response.status();
+    let text = response
+        .text()
+        .await
+        .map_err(|_| format!("response body read failed from {url}"))?;
+    if !status.is_success() {
+        return Err(format!("{url} returned HTTP {status}"));
     }
-    false
+    serde_json::from_str(&text).map_err(|_| format!("{url} returned invalid JSON"))
+}
+
+fn upstream_error(value: &Value) -> Option<String> {
+    if value.get("success").and_then(Value::as_bool) == Some(false) {
+        return value
+            .get("msg")
+            .or_else(|| value.get("message"))
+            .and_then(Value::as_str)
+            .map(|message| truncate(message, 160))
+            .or_else(|| Some("upstream reported an unsuccessful response".to_string()));
+    }
+    None
+}
+
+fn coding_plan_not_found(message: &str) -> bool {
+    let normalized = message.to_ascii_lowercase();
+    let identifies_plan = normalized.contains("coding plan");
+    identifies_plan
+        && (normalized.contains("not exist")
+            || normalized.contains("not found")
+            || normalized.contains("no active")
+            || message.contains("当前用户不存在"))
+}
+
+fn official_api_host(base_url: &str) -> Option<&'static str> {
+    let parsed = reqwest::Url::parse(base_url).ok()?;
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some_and(|port| port != 443)
+    {
+        return None;
+    }
+    match parsed.host_str()?.to_ascii_lowercase().as_str() {
+        "api.z.ai" => Some("api.z.ai"),
+        "open.bigmodel.cn" => Some("open.bigmodel.cn"),
+        _ => None,
+    }
+}
+
+fn find_customer_id(value: &Value) -> Option<String> {
+    match value {
+        Value::Object(map) => {
+            if let Some(id) = map.get("customerId").and_then(scalar_string) {
+                return Some(id);
+            }
+            map.values().find_map(find_customer_id)
+        }
+        Value::Array(items) => items.iter().find_map(find_customer_id),
+        _ => None,
+    }
+}
+
+fn scalar_string(value: &Value) -> Option<String> {
+    match value {
+        Value::String(value) if !value.trim().is_empty() => Some(value.trim().to_string()),
+        Value::Number(value) => Some(value.to_string()),
+        _ => None,
+    }
+}
+
+fn parse_plan_limit(value: &Value) -> Option<QuotaLimit> {
+    let unit = value.get("unit").and_then(Value::as_u64);
+    let raw_type = value.get("type").and_then(Value::as_str).unwrap_or("quota");
+    let label = match unit {
+        Some(3) => "5-hour token quota".to_string(),
+        Some(5) => "Monthly tool-call quota".to_string(),
+        Some(unit) => format!("{raw_type} (unit {unit})"),
+        None => raw_type.replace('_', " ").to_ascii_lowercase(),
+    };
+    let used_percent = value.get("percentage").and_then(Value::as_f64);
+    let used_count = value.get("currentValue").and_then(scalar_string);
+    let limit_count = value.get("usage").and_then(scalar_string);
+    let remaining_count = value.get("remaining").and_then(scalar_string);
+    let reset_ms = value.get("nextResetTime").and_then(Value::as_i64);
+    let reset_at = reset_ms.and_then(|ms| {
+        chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms).map(|time| time.to_rfc3339())
+    });
+    let reset_label = reset_ms.and_then(|ms| {
+        chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms)
+            .map(|time| format!("resets {} UTC", time.format("%Y-%m-%d %H:%M")))
+    });
+    Some(QuotaLimit {
+        label,
+        used_percent,
+        remaining_percent: used_percent.map(|percent| (100.0 - percent).clamp(0.0, 100.0)),
+        reset_at,
+        reset_label,
+        used_text: used_count,
+        limit_text: limit_count,
+        remaining_text: remaining_count,
+    })
+}
+
+fn attach_raw(raw: Value, key: &str, value: Value) -> Value {
+    let mut payload = match raw {
+        Value::Object(map) => Value::Object(map),
+        other => {
+            let mut map = serde_json::Map::new();
+            map.insert("models".to_string(), other);
+            Value::Object(map)
+        }
+    };
+    if let Value::Object(map) = &mut payload {
+        map.insert(key.to_string(), value);
+    }
+    payload
 }
 
 /// Decorate the raw payload with the operator-only balance diagnostic so
@@ -413,44 +638,49 @@ fn enrich_raw_with_balance_diagnostic(
     payload
 }
 
-fn primary_host(base_url: &str) -> Option<String> {
-    let trimmed = base_url
-        .trim()
-        .trim_start_matches("https://")
-        .trim_start_matches("http://");
-    let host = trimmed.split('/').next()?.trim();
-    if host.is_empty() {
-        None
-    } else {
-        Some(host.to_string())
-    }
-}
-
 fn parse_balance_response(value: &Value) -> Vec<BalanceEntry> {
     // OpenAI-style: balance_infos array of {currency,total_balance,granted_balance,topped_up_balance}
     // Z.AI-style: {"data":{"balance":"…","currency":"…",...}} or a top-level fields map.
     if let Some(arr) = value.get("balance_infos").and_then(|v| v.as_array()) {
         let mut out = Vec::new();
         for item in arr {
+            let total_balance = first_string(
+                item,
+                &["total_balance", "totalBalance", "balance", "available"],
+            );
+            if total_balance.is_empty() {
+                continue;
+            }
             out.push(BalanceEntry {
                 currency: string_field(item, "currency"),
-                total_balance: string_field(item, "total_balance"),
+                total_balance,
                 granted_balance: string_field(item, "granted_balance"),
                 topped_up_balance: string_field(item, "topped_up_balance"),
             });
         }
         return out;
     }
-    if let Some(map) = value.get("data").and_then(|v| v.as_object()) {
-        if map.contains_key("balance_infos") || map.contains_key("total_balance") {
-            return parse_balance_response(&Value::Object(map.clone()));
+    if let Some(data) = value.get("data") {
+        let nested = parse_balance_response(data);
+        if !nested.is_empty() {
+            return nested;
         }
     }
     // Single-balance map response
-    if value.get("total_balance").is_some() || value.get("balance").is_some() {
+    if value.get("total_balance").is_some()
+        || value.get("totalBalance").is_some()
+        || value.get("balance").is_some()
+    {
+        let total_balance = first_string(
+            value,
+            &["total_balance", "totalBalance", "balance", "available"],
+        );
+        if total_balance.is_empty() {
+            return Vec::new();
+        }
         return vec![BalanceEntry {
             currency: string_field(value, "currency"),
-            total_balance: first_string(value, &["total_balance", "balance", "available"]),
+            total_balance,
             granted_balance: first_string(value, &["granted_balance", "granted", "free"]),
             topped_up_balance: first_string(value, &["topped_up_balance", "topped_up", "paid"]),
         }];
@@ -460,14 +690,8 @@ fn parse_balance_response(value: &Value) -> Vec<BalanceEntry> {
 
 fn first_string(value: &Value, keys: &[&str]) -> String {
     for key in keys {
-        if let Some(s) = value.get(*key).and_then(|v| v.as_str()) {
-            return s.to_string();
-        }
-        if let Some(n) = value.get(*key).and_then(|v| v.as_f64()) {
-            return n.to_string();
-        }
-        if let Some(n) = value.get(*key).and_then(|v| v.as_i64()) {
-            return n.to_string();
+        if let Some(found) = value.get(*key).and_then(scalar_string) {
+            return found;
         }
     }
     String::new()
@@ -620,37 +844,109 @@ mod tests {
     }
 
     #[test]
+    fn parse_balance_response_handles_nested_single_balance() {
+        let raw = json!({
+            "success": true,
+            "data": {"balance": 8.5, "currency": "USD"}
+        });
+        let entries = parse_balance_response(&raw);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].total_balance, "8.5");
+        assert_eq!(entries[0].currency, "USD");
+    }
+
+    #[test]
+    fn parse_balance_response_handles_live_zai_billing_payload() {
+        let raw = json!({
+            "code": 200,
+            "success": true,
+            "data": {
+                "totalBalance": 69.90718829,
+                "accountList": [{"type": 10, "balance": 69.90718829, "frozenBalance": 0}]
+            }
+        });
+        let entries = parse_balance_response(&raw);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].total_balance, "69.90718829");
+        // The API reports an aggregate. Never sum accountList too, or the
+        // displayed amount would be double-counted.
+        assert!(entries[0].granted_balance.is_empty());
+        assert!(entries[0].topped_up_balance.is_empty());
+    }
+
+    #[test]
+    fn parses_coding_plan_quota_windows_and_counts() {
+        let raw = json!({
+            "code": 200,
+            "success": true,
+            "data": {
+                "level": "PRO",
+                "limits": [
+                    {"unit": 3, "type": "TOKENS_LIMIT", "percentage": 47, "nextResetTime": 1760000000000_i64},
+                    {"unit": 5, "type": "TIME_LIMIT", "percentage": 38, "currentValue": 38, "usage": 100, "remaining": 62, "nextResetTime": 1761000000000_i64}
+                ]
+            }
+        });
+        let data = raw["data"].as_object().unwrap();
+        let limits = data["limits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(parse_plan_limit)
+            .collect::<Vec<_>>();
+        assert_eq!(limits.len(), 2);
+        assert_eq!(limits[0].label, "5-hour token quota");
+        assert_eq!(limits[0].used_percent, Some(47.0));
+        assert!(limits[0].reset_at.is_some());
+        assert_eq!(limits[1].label, "Monthly tool-call quota");
+        assert_eq!(limits[1].used_text.as_deref(), Some("38"));
+        assert_eq!(limits[1].limit_text.as_deref(), Some("100"));
+        assert_eq!(limits[1].remaining_text.as_deref(), Some("62"));
+    }
+
+    #[test]
+    fn coding_plan_missing_response_handles_zai_chinese_message() {
+        assert!(coding_plan_not_found("当前用户不存在coding plan"));
+        assert!(coding_plan_not_found("Coding Plan not found"));
+        assert!(!coding_plan_not_found("request timed out"));
+        assert!(!coding_plan_not_found(
+            "Coding Plan quota service unavailable"
+        ));
+    }
+
+    #[test]
+    fn customer_id_extraction_preserves_large_integer_precision() {
+        let response = json!({"data": {"customerId": 82331755979833874_u64}});
+        assert_eq!(
+            find_customer_id(&response).as_deref(),
+            Some("82331755979833874")
+        );
+    }
+
+    #[test]
     fn parse_balance_response_returns_empty_when_nothing_usable() {
         assert!(parse_balance_response(&json!({"success": false})).is_empty());
         assert!(parse_balance_response(&json!({"balance_infos": []})).is_empty());
+        assert!(parse_balance_response(&json!({"data": {"totalBalance": null}})).is_empty());
     }
 
     #[test]
-    fn looks_like_zai_not_found_catches_spring_proxy_404s() {
-        assert!(looks_like_zai_not_found(&json!({
-            "code": 500,
-            "msg": "404 NOT_FOUND",
-            "success": false
-        })));
-        assert!(looks_like_zai_not_found(&json!({
-            "code": "500",
-            "msg": "404 NOT_FOUND",
-            "success": false
-        })));
-        assert!(!looks_like_zai_not_found(&json!({
-            "success": true,
-            "data": {"balance_infos": []}
-        })));
-    }
-
-    #[test]
-    fn primary_host_strips_scheme_and_path() {
+    fn vendor_quota_host_is_exactly_allowlisted() {
         assert_eq!(
-            primary_host("https://api.z.ai/api/paas/v4"),
-            Some("api.z.ai".to_string())
+            official_api_host("https://api.z.ai/api/paas/v4"),
+            Some("api.z.ai")
         );
-        assert_eq!(primary_host("https://z.ai"), Some("z.ai".to_string()));
-        assert_eq!(primary_host("not-a-url"), Some("not-a-url".to_string()));
+        assert_eq!(
+            official_api_host("https://open.bigmodel.cn/api/coding/paas/v4"),
+            Some("open.bigmodel.cn")
+        );
+        assert_eq!(official_api_host("https://api.z.ai.evil.example/v1"), None);
+        assert_eq!(official_api_host("http://api.z.ai/api/paas/v4"), None);
+        assert_eq!(
+            official_api_host("https://integrate.api.nvidia.com/v1"),
+            None
+        );
+        assert_eq!(official_api_host("not-a-url"), None);
     }
 
     #[test]
@@ -661,7 +957,9 @@ mod tests {
         for note in [
             BALANCE_NOTE_LIVE,
             BALANCE_NOTE_NO_PUBLIC_ENDPOINT,
-            BALANCE_NOTE_SUBSCRIPTION,
+            BALANCE_NOTE_CUSTOM_ENDPOINT,
+            BALANCE_NOTE_PLAN_NOT_FOUND,
+            BALANCE_NOTE_PLAN_QUOTA_UNAVAILABLE,
         ] {
             assert!(
                 !note.contains("http") && !note.contains("/api"),
@@ -687,11 +985,11 @@ mod tests {
         let out = enrich_raw_with_balance_diagnostic(
             raw,
             &account,
-            Some("https://api.z.ai/api/finance/balance returned 401"),
+            Some("https://api.z.ai/api/platform-charge-zai/business/accountBalance returned 401"),
         );
         assert_eq!(
             out["balance_diagnostic"],
-            "https://api.z.ai/api/finance/balance returned 401"
+            "https://api.z.ai/api/platform-charge-zai/business/accountBalance returned 401"
         );
         assert_eq!(out["balance_account_type"], "api_usage");
         assert!(out["data"].is_array());

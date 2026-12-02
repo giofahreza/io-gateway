@@ -10646,7 +10646,7 @@ async fn dashboard() -> impl IntoResponse {
     <div id="addGlmModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="addGlmTitle" aria-hidden="true" style="display:none;">
       <div class="modal-card">
         <h2 id="addGlmTitle" style="margin-top:0;">Add GLM Account</h2>
-        <p>Paste a Z.AI GLM API key. Pick the account type that matches your billing. The gateway probes the upstream balance endpoint on save and surfaces live balances when Z.AI exposes them.</p>
+        <p>Paste a Z.AI GLM API key. API usage accounts show available PAYG balance; Coding Plan accounts show quota usage and reset times. Balance and quota checks run only for official Z.AI or BigModel API hosts.</p>
         <p class="muted" style="margin-top:4px;">Tip: pasting an OpenAI/Codex base URL with <code>/coding/</code> auto-selects <code>subscription</code>; <code>/paas/</code> auto-selects <code>api_usage</code>.</p>
         <div class="modal-actions" style="margin-top:8px;">
           <button type="button" onclick="window.open('/login/glm/start', '_blank', 'noopener')">Open Helper</button>
@@ -11341,7 +11341,8 @@ async fn dashboard() -> impl IntoResponse {
           else if (status === 'unreachable') { tone = 'warn'; icon = '\u26a0\ufe0f'; }
           else if (status === 'probe_error') { tone = 'warn'; icon = '\u26a0\ufe0f'; }
           else if (status === 'subscription') { tone = 'info'; icon = '\u2139\ufe0f'; }
-          html += '<br><span class="glm-balance-tone ' + tone + '">' + icon + ' Balance ' +
+          const resultLabel = status === 'subscription' ? 'Coding Plan' : 'Balance';
+          html += '<br><span class="glm-balance-tone ' + tone + '">' + icon + ' ' + resultLabel + ' ' +
             status + ': ' + escapeHtml(data.balance_message || '') + '</span>';
           if (Array.isArray(data.balances) && data.balances.length) {
             html += '<ul class="glm-balance-list">';

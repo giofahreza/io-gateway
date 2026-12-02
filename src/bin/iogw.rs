@@ -6627,6 +6627,11 @@ fn quota_rows_from_account(provider: &str, account: &Value) -> Vec<QuotaRow> {
             &mut rows,
         );
     }
+    // GLM API-usage accounts can report a PAYG balance without any usage
+    // window. Do not invent a "not reported" quota row for that account.
+    if rows.is_empty() && provider == "glm" && account.get("balances").is_some() {
+        return rows;
+    }
     if rows.is_empty() {
         let used_percent_value =
             first_number_recursive(account, &["used_percent", "usage_percent", "percent_used"])
@@ -7102,6 +7107,26 @@ fn quota_detail_from_parts(
             limit_text
         };
         return format!("{remaining}/{limit} (no reset info)");
+    }
+    if provider == "glm" && (!used_text.is_empty() || !limit_text.is_empty()) {
+        let percent = used_percent
+            .map(|value| format!("{value:.1}%"))
+            .unwrap_or_else(|| "N/A".to_string());
+        let limit = if limit_text.is_empty() {
+            "?".to_string()
+        } else {
+            limit_text
+        };
+        let mut detail = format!("{percent} ({used_text}/{limit} calls");
+        if let Some(remaining) = scalar_text(value, &["remaining_text", "remaining"]) {
+            detail.push_str(&format!(", {remaining} left"));
+        }
+        detail.push(')');
+        if !reset.trim().is_empty() {
+            detail.push(' ');
+            detail.push_str(reset.trim());
+        }
+        return detail;
     }
     if provider == "minimax" {
         let used = used_percent
@@ -9898,6 +9923,26 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["Requests", "Requests (2)"]
         );
+
+        let glm = quota_rows_from_provider(
+            "glm",
+            &json!({"accounts": [{
+                "label": "GLM Plan",
+                "account_type": "subscription",
+                "limits": [{
+                    "label": "Monthly tool-call quota",
+                    "used_percent": 38.0,
+                    "used_text": "38",
+                    "limit_text": "100",
+                    "remaining_text": "62",
+                    "reset_at": "2026-09-29T03:44:00Z"
+                }]
+            }]}),
+        );
+        assert_eq!(glm.len(), 1);
+        assert_eq!(glm[0].limit_label, "Monthly tool-call quota");
+        assert!(glm[0].detail_text.contains("38.0% (38/100 calls, 62 left)"));
+        assert!(glm[0].detail_text.contains("2026-09-29T03:44:00Z"));
 
         let gemini = quota_rows_from_provider(
             "gemini",
