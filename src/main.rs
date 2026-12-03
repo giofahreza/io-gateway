@@ -8487,7 +8487,6 @@ async fn dashboard() -> impl IntoResponse {
           // cards do. Surface that limitation once at the bottom of the
           // per-kind block instead of leaving the user wondering.
           noteLines.push('xAI OAuth does not expose reset time; quota resets on an opaque schedule.');
-          if (quotaStatusText(quota) && !quotaMessageIsError(quotaStatusText(quota))) noteLines.push(quotaStatusText(quota));
           bars += '<details class="quota-notes muted"><summary>Quota notes</summary>'
             + noteLines.map(function(line) { return '<div class="quota-cost-line">' + escapeHtml(line) + '</div>'; }).join('')
             + '</details>';
@@ -8553,9 +8552,6 @@ async fn dashboard() -> impl IntoResponse {
               + balanceHtml
               + '</div>';
           }
-        }
-        if (quotaStatusText(quota) && !quotaMessageIsError(quotaStatusText(quota)) && !quota.kinds && !(hasBalances || hasBalanceNote)) {
-          bars += '<div class="muted quota-status">' + escapeHtml(quotaStatusText(quota)) + '</div>';
         }
         return bars ? '<div class="card-quota">' + bars + '</div>' : '';
       }

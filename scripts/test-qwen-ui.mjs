@@ -71,6 +71,14 @@ assert.match(percentage,/25\.0%/);
 assert.ok(!percentage.includes('% used'));
 assert.ok(!percentage.includes('>/ <'));
 console.log('Real quota renderer preserves zero and shows percentages when allowances are unknown.');
+for (const provider of ['claude', 'qwen', 'glm']) {
+  const withStatus = context.renderQuotaBars({
+    status_msg: 'Claude usage loaded from /api/oauth/usage.',
+    current_window: {used_percent: 12},
+  }, {provider});
+  assert.doesNotMatch(withStatus, /Claude usage loaded|quota-status/,
+    provider + ' account cards omit informational quota status text');
+}
 assert.match(context.renderUsageCredits({credits:{balance:36000,estimated:true}}),/≈ 36000/);
 assert.doesNotMatch(elements.get('qwenCards').innerHTML,/connect Qwen Cloud account|Edit account/i);
 
