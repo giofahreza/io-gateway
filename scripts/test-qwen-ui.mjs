@@ -79,6 +79,18 @@ for (const provider of ['claude', 'qwen', 'glm']) {
   assert.doesNotMatch(withStatus, /Claude usage loaded|quota-status/,
     provider + ' account cards omit informational quota status text');
 }
+const quotaNotes = context.renderQuotaBars({
+  kinds: {DEFAULT_TEXT: {rate_limits: {requests: {limit: 100, remaining: 50}}}},
+}, {provider: 'grok'});
+assert.match(quotaNotes, /<details class="quota-notes muted"><summary>Quota notes<\/summary>/);
+assert.doesNotMatch(quotaNotes, /<div class="quota-notes/);
+const sharedDisclosureStyle = main.match(/\.account-attention-details,\s*\.reset-credit-details,\s*\.account-meta,\s*\.quota-notes,\s*\.account-models,\s*\.meta-raw-details\s*\{([^}]+)\}/);
+assert.ok(sharedDisclosureStyle, 'all account-card disclosures share one style rule');
+assert.match(sharedDisclosureStyle[1], /clear:\s*both\s*;/);
+assert.match(sharedDisclosureStyle[1], /margin-top:\s*10px\s*;/);
+assert.match(sharedDisclosureStyle[1], /line-height:\s*1\.45\s*;/);
+assert.match(main, /\.quota-notes\s*\{\s*flex-basis:\s*100%\s*;\s*\}/,
+  'quota notes occupy their own row in the flex quota container');
 assert.match(context.renderUsageCredits({credits:{balance:36000,estimated:true}}),/≈ 36000/);
 assert.doesNotMatch(elements.get('qwenCards').innerHTML,/connect Qwen Cloud account|Edit account/i);
 

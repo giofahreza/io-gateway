@@ -4306,9 +4306,14 @@ async fn dashboard() -> impl IntoResponse {
         border-radius: 50%;
         background: var(--warning);
       }
-      .account-attention-details {
+      .account-attention-details,
+      .reset-credit-details,
+      .account-meta,
+      .quota-notes,
+      .account-models,
+      .meta-raw-details {
         clear: both;
-        margin-top: 8px;
+        margin-top: 10px;
         line-height: 1.45;
       }
       .account-attention-details summary {
@@ -4421,11 +4426,6 @@ async fn dashboard() -> impl IntoResponse {
         flex-wrap: wrap;
         font-size: 13px;
         margin-bottom: 10px;
-      }
-      .reset-credit-details {
-        clear: both;
-        margin: 2px 0 10px;
-        line-height: 1.45;
       }
       .reset-credit-details summary {
         cursor: pointer;
@@ -4609,11 +4609,6 @@ async fn dashboard() -> impl IntoResponse {
         flex: 1;
         min-width: 220px;
       }
-      .account-models {
-        clear: both;
-        margin-top: 10px;
-        line-height: 1.45;
-      }
       .account-models summary,
       .account-meta summary,
       .quota-notes summary {
@@ -4702,10 +4697,6 @@ async fn dashboard() -> impl IntoResponse {
         color: var(--muted);
         font-weight: 600;
       }
-      .account-meta,
-      .quota-notes {
-        margin-top: 8px;
-      }
       .meta-list {
         display: grid;
         gap: 4px;
@@ -4719,6 +4710,9 @@ async fn dashboard() -> impl IntoResponse {
       .meta-raw-details {
         min-width: 0;
         padding: 6px 0;
+      }
+      .quota-notes {
+        flex-basis: 100%;
       }
       .meta-raw-details summary {
         cursor: pointer;
