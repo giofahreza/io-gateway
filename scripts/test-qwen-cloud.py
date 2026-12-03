@@ -36,6 +36,7 @@ def run(serve):
         check(connected['quota_connection']['status']=='expired' and connected['quota_connection']['email']=='owner@example.test', 'connection metadata reports expiry and identity')
         _, quota = request(base,'/compatible/quota.json')
         check(quota['accounts'][0]['quota_status']=='login_required' and 'expired' in quota['accounts'][0]['notes'][0], 'expired connection requests reconnect without an upstream read')
+        check(quota['accounts'][0]['error'] == quota['accounts'][0]['notes'][0], 'expired connection reports an account attention error')
         for secret in ['synthetic-private-management-token','sk-sp-private-fixture','private-user-id']:
             check(secret not in json.dumps([listing,quota]), 'management credentials stay private')
         edit = {'file_name':'connected.json','label':'Renamed','service':'qwen_token_plan','models':['auto']}
@@ -47,6 +48,7 @@ def run(serve):
         check('cloud_auth' not in retained and retained['api_key']==saved_account['api_key'], 'disconnect removes management token and preserves inference')
         _, quota = request(base,'/compatible/quota.json')
         check('expired' not in quota['accounts'][0]['notes'][0], 'disconnect clears cached quota')
+        check(not quota['accounts'][0].get('error'), 'optional disconnected quota does not report an error')
     with fixture.gateway(binary, initial_accounts={'connected.json':saved_account}) as (base,directory):
         check(request(base,'/compatible/save',{**edit,'api_key':'sk-sp-replacement-fixture'})[0]==200, 'replace inference key')
         check(json.loads((directory/'auths'/'connected.json').read_text())['cloud_auth'] is None, 'replacing API key clears previous management account')

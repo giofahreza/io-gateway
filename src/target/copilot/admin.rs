@@ -191,6 +191,7 @@ pub async fn quota_accounts(state: &crate::AppState) -> Vec<serde_json::Value> {
             "file_name": account.file_name,
             "account_type": account.account_type,
             "is_available": account.enabled && status.is_empty(),
+            "error": if account.enabled && !status.is_empty() { Some(status.join(" | ")) } else { None },
             "status_msg": if status.is_empty() {
                 "GitHub Copilot quota and models loaded from live account metadata.".to_string()
             } else {

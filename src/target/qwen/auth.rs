@@ -1465,6 +1465,7 @@ mod tests {
                     crate::notifications::NotificationSettings::default(),
                 )),
                 account_routing: Arc::new(Mutex::new(crate::AccountRoutingSettings::default())),
+                account_labels: Arc::new(Mutex::new(HashMap::new())),
                 disabled: Arc::new(Mutex::new(HashSet::new())),
                 persistence_tx: std::sync::mpsc::channel().0,
                 account_router: Arc::new(Mutex::new(HashMap::new())),

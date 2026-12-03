@@ -255,6 +255,9 @@ def run(binary, serve):
             prioritize(failing_id)
             before = len(CALLS)
             check(request(base, '/v1/chat/completions', failover_prompt, key=GATEWAY_KEY)[0] == 200 and len(CALLS) == before + 2, 'priority endpoint fails over within the priority pool')
+            _, account_listing = request(base, '/compatible/accounts.json')
+            failed_account = next(a for a in account_listing['accounts'] if a['account_id'] == failing_id)
+            check(failed_account['last_error_at'] and failed_account['last_error_message'], 'account snapshot includes the latest failure and its timestamp')
             # Never fall back to an unrelated account that does not offer the model.
             before = len(CALLS)
             status, _ = request(base, '/v1/chat/completions', {'model': 'cmp:unknown-model', 'messages': [{'role': 'user', 'content': 'hi'}]}, key=GATEWAY_KEY)

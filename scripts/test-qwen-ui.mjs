@@ -21,7 +21,7 @@ const context = vm.createContext({
   accountDetailStateKey:()=>'',detailToggleAttrs:()=>'',renderAttentionDetails:()=>'',
   renderAccountModels:account=>'<models>'+account.models.join(',')+'</models>',
 });
-for (const name of ['formatNumber','accountUsagePills','renderUsageCredits','renderProviderCards','connectionRows','renderMetaLine','renderDateTimeMetaLine','renderLongMetaLine','firstPresent','renderMetaDetails']) {
+for (const name of ['formatNumber','quotaErrorText','quotaStatusText','quotaMessageIsError','accountUsagePills','renderUsageCredits','renderProviderCards','connectionRows','renderMetaLine','renderDateTimeMetaLine','renderLongMetaLine','firstPresent','renderMetaDetails']) {
   const start=main.indexOf('      function '+name+'(');
   const end=main.indexOf('\n      function ',start+1);
   vm.runInContext(main.slice(start,end),context);
@@ -48,7 +48,7 @@ await context.refreshCompatibleAccounts();
 const html=elements.get('qwenCards').innerHTML;
 for (const expected of ['12.50 USD','cash balance','2.50 USD','credit limit','10 USD']) assert.ok(html.includes(expected));
 assert.equal((html.match(/quota-status/g)||[]).length,1,'credits show on a single line');
-assert.match(html,/Connection details<\/summary><div class="meta-list">.*openai base URL: <\/span><code>https:\/\/token-plan\.maas\.qwencloudapi\.com/s);
+assert.doesNotMatch(html,/openai base URL|anthropic base URL|token-plan\.maas\.qwencloudapi\.com/);
 assert.match(html,/<models>cmp:auto<\/models>/);
 assert.ok(!html.includes('<dl'));
 context.renderQwenProviderCards();

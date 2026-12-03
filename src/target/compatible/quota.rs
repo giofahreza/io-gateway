@@ -87,7 +87,10 @@ pub async fn get_quota_summaries(state: &crate::AppState) -> Vec<Value> {
                 } else {
                     "login_required"
                 });
-                if value["quota_status"] != "login_required" {
+                if value["quota_status"] != "login_required"
+                    || account.console_cookie.is_some()
+                    || account.cloud_auth.is_some()
+                {
                     value["error"] = json!(message);
                 }
                 value["notes"] = json!([message]);

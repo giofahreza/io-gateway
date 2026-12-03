@@ -260,6 +260,53 @@ mod tests {
         assert_eq!(saved["base_url"], Value::String(server.base_url.clone()));
     }
 
+    #[tokio::test]
+    async fn account_label_editor_saves_only_valid_account_display_names() {
+        let ctx = TestContext::new("http://unused-deepseek-base");
+        let credential_path = ctx.auth_dir.join("deepseek-ds-test.json");
+        let credential = br#"{"type":"deepseek","account_id":"ds-test","api_key":"fixture-secret","label":"Original"}"#;
+        std::fs::write(&credential_path, credential).unwrap();
+        ctx.state.deepseek_accounts.lock().unwrap().push(
+            crate::target::deepseek::accounts::DeepSeekAccount {
+                account_id: "ds-test".to_string(),
+                label: "Original".to_string(),
+                file_name: Some("deepseek-ds-test.json".to_string()),
+                enabled: true,
+                ..Default::default()
+            },
+        );
+
+        let response = crate::admin_account_labels_post(
+            State(ctx.state.clone()),
+            axum::http::HeaderMap::new(),
+            Json(crate::AccountLabelUpdateRequest {
+                provider: "deepseek".to_string(),
+                account_key: "deepseek:account_id:ds-test".to_string(),
+                label: "Personal DeepSeek".to_string(),
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let saved: Value = serde_json::from_slice(
+            &std::fs::read(ctx.auth_dir.join("account-labels.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved["deepseek:account_id:ds-test"], "Personal DeepSeek");
+        assert_eq!(std::fs::read(&credential_path).unwrap(), credential);
+
+        let invalid = crate::admin_account_labels_post(
+            State(ctx.state.clone()),
+            axum::http::HeaderMap::new(),
+            Json(crate::AccountLabelUpdateRequest {
+                provider: "deepseek".to_string(),
+                account_key: "deepseek:account_id:other".to_string(),
+                label: "Wrong account".to_string(),
+            }),
+        )
+        .await;
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    }
+
     struct TestContext {
         auth_dir: PathBuf,
         state: crate::AppState,
@@ -353,6 +400,7 @@ mod tests {
                     crate::notifications::NotificationSettings::default(),
                 )),
                 account_routing: Arc::new(Mutex::new(crate::AccountRoutingSettings::default())),
+                account_labels: Arc::new(Mutex::new(HashMap::new())),
                 disabled: Arc::new(Mutex::new(HashSet::new())),
                 persistence_tx: std::sync::mpsc::channel().0,
                 account_router: Arc::new(Mutex::new(HashMap::new())),

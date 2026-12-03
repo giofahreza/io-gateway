@@ -338,10 +338,16 @@ function buildCompatibleCard(account) {
     const connection = account.quota_connection || {};
     const connectionLabel = connection.status === 'connected'
       ? 'Connected' + (connection.email ? ' as ' + connection.email : '')
-      : connection.status === 'expired' ? 'Sign-in expired. Reconnect to show quota.' : '';
+      : '';
     const formats = [account.base_url && 'OpenAI', account.anthropic_base_url && 'Anthropic'].filter(Boolean).join(' + ');
+    const qwenCloud = isQwenCloudAccount(account);
     // Same shape as the other provider cards: URLs live under Connection details and models carry their cmp: prefix.
-    const shown = Object.assign({}, account, {base_url: '', openai_base_url: account.base_url, models: account.models.map(id => 'cmp:' + id)});
+    const shown = Object.assign({}, account, {
+      base_url: '',
+      openai_base_url: qwenCloud ? '' : account.base_url,
+      anthropic_base_url: qwenCloud ? '' : account.anthropic_base_url,
+      models: account.models.map(id => 'cmp:' + id)
+    });
     const rows = connectionRows('compatible', shown, quota).concat([
       renderMetaLine('service', account.service_label, false),
       renderMetaLine('quota connection', connectionLabel, false),
@@ -358,11 +364,14 @@ function buildCompatibleCard(account) {
       + (quota
         ? renderQuotaBars(quota, {provider:'compatible',key:key})
           + renderUsageCredits({credits: {balance: credits.balance, currency: credits.currency, estimated: credits.estimated, unlimited: credits.unlimited, has_credits: credits.has_credits}})
-          + (quota.notes || []).map(note => '<p class="muted">' + escapeHtml(note) + '</p>').join('')
+          + (quota.notes || []).filter(note => (!quotaErrorText(quota) || !String(note).includes(quotaErrorText(quota)))
+              && !quotaMessageIsError(note)
+              && !String(note).startsWith('Token Plan credits are subscription units'))
+            .map(note => '<p class="muted">' + escapeHtml(note) + '</p>').join('')
         : '')
       + renderAccountModels(shown, quota, 'compatible', key)
       + renderMetaDetails(rows, 'Connection details', 'compatible', account, key)
-      + renderAttentionDetails('compatible', account, key)
+      + renderAttentionDetails('compatible', account, key, quota)
       + '</div>';
 }
 async function refreshQwenGroup() {

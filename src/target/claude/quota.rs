@@ -175,17 +175,9 @@ fn merge_fetch_with_stale(stale: QuotaCacheEntry, fetched: QuotaCacheEntry) -> Q
     if !has_any_quota(&stale.summary) {
         return fetched;
     }
-    let mut summary = stale.summary;
-    summary.status_msg = format!(
-        "{} Last live Claude usage probe failed: {}",
-        summary.status_msg,
-        fetched.error.clone().unwrap_or_default()
-    )
-    .trim()
-    .to_string();
     QuotaCacheEntry {
         fetched_at: std::time::Instant::now(),
-        summary,
+        summary: stale.summary,
         error: fetched.error,
     }
 }
@@ -922,6 +914,70 @@ fn has_any_quota(summary: &QuotaSummary) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_refreshes_keep_stale_quota_and_only_the_latest_error() {
+        let mut cached = QuotaCacheEntry {
+            fetched_at: std::time::Instant::now(),
+            summary: QuotaSummary {
+                status_msg: "Last successful usage snapshot".into(),
+                current_window: Some(QuotaBucketSummary {
+                    used_percent: Some(42.0),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            error: None,
+        };
+
+        for i in 0..250 {
+            cached = merge_fetch_with_stale(
+                cached,
+                QuotaCacheEntry {
+                    fetched_at: std::time::Instant::now(),
+                    summary: QuotaSummary::default(),
+                    error: Some(format!("quota refresh failed {i}")),
+                },
+            );
+        }
+        assert_eq!(cached.summary.status_msg, "Last successful usage snapshot");
+        assert_eq!(
+            cached.summary.current_window.unwrap().used_percent,
+            Some(42.0)
+        );
+        assert_eq!(cached.error.as_deref(), Some("quota refresh failed 249"));
+
+        let failed_without_stale = merge_fetch_with_stale(
+            QuotaCacheEntry {
+                fetched_at: std::time::Instant::now(),
+                summary: QuotaSummary::default(),
+                error: None,
+            },
+            QuotaCacheEntry {
+                fetched_at: std::time::Instant::now(),
+                summary: QuotaSummary {
+                    status_msg: "first failure".into(),
+                    ..Default::default()
+                },
+                error: Some("first failure".into()),
+            },
+        );
+        assert_eq!(failed_without_stale.summary.status_msg, "first failure");
+
+        let recovered = merge_fetch_with_stale(
+            failed_without_stale,
+            QuotaCacheEntry {
+                fetched_at: std::time::Instant::now(),
+                summary: QuotaSummary {
+                    status_msg: "fresh quota".into(),
+                    ..Default::default()
+                },
+                error: None,
+            },
+        );
+        assert_eq!(recovered.summary.status_msg, "fresh quota");
+        assert!(recovered.error.is_none());
+    }
 
     #[test]
     fn monetary_credits_preserve_minor_units_and_do_not_invent_balance_from_cap() {

@@ -226,6 +226,7 @@ struct AppState {
     internal_proxy_secret: Arc<String>,
     notification_settings: Arc<Mutex<notifications::NotificationSettings>>,
     account_routing: Arc<Mutex<AccountRoutingSettings>>,
+    account_labels: Arc<Mutex<HashMap<String, String>>>,
     disabled: Arc<Mutex<HashSet<String>>>,
     persistence_tx: mpsc::Sender<PersistenceEvent>,
     account_router: Arc<Mutex<HashMap<String, AccountRuntimeState>>>,
@@ -516,6 +517,33 @@ mod api_key_registry_tests {
             created.key.id,
             created.plain_text_key,
         )
+    }
+
+    #[test]
+    fn account_label_overrides_round_trip_in_the_auth_directory() {
+        let directory = temp_dir();
+        let credential_path = directory.join("codex-account.json");
+        std::fs::write(
+            &credential_path,
+            br#"{"type":"codex","access_token":"fixture"}"#,
+        )
+        .unwrap();
+        let cfg = test_config(directory.clone());
+        let labels = HashMap::from([(
+            "codex:account_id:fixture-id".to_string(),
+            "Personal Codex".to_string(),
+        )]);
+
+        persist_account_labels(&cfg, &labels).unwrap();
+
+        assert_eq!(load_account_labels(&cfg), labels);
+        assert!(
+            credential_path.exists(),
+            "label edits do not rewrite credentials"
+        );
+        assert_eq!(account_label_provider_key("antigravity"), Some("agw"));
+        assert_eq!(account_label_provider_key("qwen"), Some("qwen"));
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
@@ -2107,6 +2135,7 @@ async fn main() {
     let admin_sessions = admin_auth::load_sessions(&admin_session_path(&cfg));
     let notification_settings = notifications::load(&cfg);
     let account_routing = load_account_routing_settings(&cfg);
+    let account_labels = load_account_labels(&cfg);
     // Read, reconcile, and persist the compatibility key under the same
     // stable cross-process lock used by the live registry. Without this,
     // simultaneous starts can publish different legacy snapshots and leave a
@@ -2231,6 +2260,7 @@ async fn main() {
         internal_proxy_secret: Arc::new(Uuid::new_v4().simple().to_string()),
         notification_settings: Arc::new(Mutex::new(notification_settings)),
         account_routing: Arc::new(Mutex::new(account_routing)),
+        account_labels: Arc::new(Mutex::new(account_labels)),
         disabled: Arc::new(Mutex::new(disabled)),
         persistence_tx,
         account_router: Arc::new(Mutex::new(HashMap::new())),
@@ -2286,6 +2316,10 @@ async fn main() {
             axum::routing::post(admin_codex_reset_credit_review_route),
         )
         .route("/admin/account-routing", any(admin_account_routing_route))
+        .route(
+            "/admin/account-labels",
+            axum::routing::get(admin_account_labels_get).post(admin_account_labels_post),
+        )
         .route(
             "/admin/account-routing/priority",
             any(admin_account_routing_priority_route),
@@ -5663,6 +5697,18 @@ async fn dashboard() -> impl IntoResponse {
         </div>
       </div>
     </div>
+    <div id="accountLabelModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="accountLabelTitle" aria-hidden="true" style="display:none;">
+      <div class="modal-card">
+        <h2 id="accountLabelTitle" style="margin-top:0;">Edit account label</h2>
+        <p class="muted">Choose the name shown for this account in the dashboard.</p>
+        <form id="accountLabelForm">
+          <label for="accountLabelInput">Account label</label>
+          <input id="accountLabelInput" maxlength="80" required autocomplete="off">
+          <p id="accountLabelStatus" class="muted" role="status" aria-live="polite"></p>
+          <div class="modal-actions"><button id="accountLabelSave" type="submit">Save label</button><button type="button" id="accountLabelCancel" class="secondary-button">Cancel</button></div>
+        </form>
+      </div>
+    </div>
     <script src="/assets/compatible.js?v=qwen-cloud-navigation-2"></script>
     <script>
       let adminAuthEnabled = false;
@@ -5745,6 +5791,7 @@ async fn dashboard() -> impl IntoResponse {
         'addGlmModal',
         'appSettingsModal',
         'customModelModal',
+        'accountLabelModal',
         'confirmActionModal'
       ];
       const dashboardState = {
@@ -5773,6 +5820,8 @@ async fn dashboard() -> impl IntoResponse {
         notificationSettings: null,
         codexResetCreditAutomation: null,
         accountRouting: { providers: {} },
+        accountLabels: {},
+        accountLabelEditing: null,
         apiKeys: [],
         apiKeyAccounts: [],
         apiKeyEditingId: '',
@@ -7501,7 +7550,31 @@ async fn dashboard() -> impl IntoResponse {
       function quotaForAccount(provider, a) {
         const map = dashboardState.quotas[provider];
         if (!map) return null;
-        return map.get(accountKey(a)) || map.get(a && a.label) || map.get(a && a.file_name) || map.get(a && a.email) || null;
+        a = a || {};
+        const keys = provider === 'compatible'
+          ? [a.account_id, a.file_name, a.label]
+          : [a.file_name, a.label, a.email, a.account_id, a.organization_uuid, a.login, a.user_id, a.subject];
+        for (const key of keys) {
+          if (key && map.has(key)) return map.get(key);
+        }
+        if (provider === 'grok' && (dashboardState.providers.grok || []).length === 1 && map.size === 1) {
+          return map.values().next().value || null;
+        }
+        return null;
+      }
+      function quotaErrorText(quota) {
+        const error = quota && quota.error;
+        if (typeof error === 'string') return error.trim();
+        if (error && typeof error === 'object') return String(error.message || error.code || '').trim();
+        return '';
+      }
+      function quotaStatusText(quota) {
+        const status = String(quota && quota.status_msg || '').trim();
+        const error = quotaErrorText(quota);
+        return error ? '' : status;
+      }
+      function quotaMessageIsError(value) {
+        return /\b(error|fail(?:ed|ure)?|expired|invalid|unavailable|unauthori[sz]ed|denied|timed? out|timeout|exception|could not|unable)\b/i.test(String(value || ''));
       }
       function pushQuotaPercent(values, bucket) {
         if (bucket && bucket.used_percent != null) {
@@ -7616,20 +7689,43 @@ async fn dashboard() -> impl IntoResponse {
         }
         return values.filter(Number.isFinite);
       }
-      function maxAccountQuotaPercent(provider, a) {
-        const quota = quotaForAccount(provider, a);
+      function maxAccountQuotaPercent(provider, a, quota) {
+        if (quota === undefined) quota = quotaForAccount(provider, a);
         const values = accountQuotaPercents(provider, quota);
         return values.length ? Math.max.apply(Math, values) : 0;
       }
       function accountAttentionItems(item) {
         const provider = item.provider;
         const account = item.account || {};
+        const quota = item.quota === undefined ? quotaForAccount(provider, account) : item.quota;
+        const quotaError = quotaErrorText(quota);
         const items = [];
+        if (provider === 'codex' && quota && !quota.rate_limit_reset_credits) {
+          items.push({
+            key: 'reset credit error',
+            title: 'Reset credits unavailable',
+            detail: 'Reset credit details are temporarily unavailable.'
+          });
+        }
+        if (provider === 'codex' && quota && quota.reset_credit_action_unavailable) {
+          items.push({
+            key: 'reset credit error',
+            title: 'Reset history unavailable',
+            detail: 'Reset history is temporarily unavailable. Try again later.'
+          });
+        }
         if (account.enabled === false) {
           items.push({
             key: 'disabled',
             title: 'Disabled account',
             detail: 'This account is disabled and will not be selected until it is enabled.'
+          });
+        }
+        if (account.quota_connection && String(account.quota_connection.status || '').toLowerCase() === 'expired') {
+          items.push({
+            key: 'quota error',
+            title: 'Qwen Cloud quota sign-in expired',
+            detail: 'Reconnect the Qwen Cloud account to show quota and credit details.'
           });
         }
         if (isExpired(account.expired_at)) {
@@ -7642,15 +7738,49 @@ async fn dashboard() -> impl IntoResponse {
         if (hasCurrentError(account)) {
           var errorDetail = 'Total recorded errors: ' + formatNumber(account.errors || 0) + '.';
           if (account.last_error_at) errorDetail += ' Last error: ' + formatDashboardDateTime(account.last_error_at, account.last_error_at) + '.';
-          if (account.last_error_message) errorDetail += ' Detail: ' + account.last_error_message + '.';
+          if (account.last_error_message) errorDetail += ' Detail: ' + previewText(account.last_error_message, 600);
           if (account.last_success_at) errorDetail += ' Last success: ' + formatDashboardDateTime(account.last_success_at, account.last_success_at) + '.';
           items.push({
             key: 'errors',
             title: 'Current errors',
-            detail: errorDetail
+            detail: errorDetail,
+            fullError: account.last_error_message
           });
         }
-        var maxQuota = maxAccountQuotaPercent(provider, account);
+        if (quotaError) {
+          const currentError = hasCurrentError(account) && String(account.last_error_message || '').replace(/\s+/g, ' ').trim();
+          const normalizedQuotaError = quotaError.replace(/\s+/g, ' ').trim();
+          if (currentError && currentError === normalizedQuotaError) {
+            items[items.length - 1].detail += ' The quota check also failed; quota values may be unavailable or out of date.';
+          } else {
+            items.push({
+              key: 'quota error',
+              title: 'Quota check failed',
+              detail: previewText(quotaError, 600) + ' Quota values may be unavailable or out of date.',
+              fullError: quotaError
+            });
+          }
+        }
+        var quotaMessages = [];
+        var quotaStatus = quotaStatusText(quota);
+        if (quotaMessageIsError(quotaStatus)) quotaMessages.push(quotaStatus);
+        if (quota && quotaMessageIsError(quota.balance_note)) quotaMessages.push(String(quota.balance_note));
+        if (quota && Array.isArray(quota.notes)) {
+          quota.notes.forEach(function(note) { if (quotaMessageIsError(note)) quotaMessages.push(String(note)); });
+        }
+        quotaMessages.forEach(function(message) {
+          var normalized = message.replace(/\s+/g, ' ').trim().toLowerCase();
+          if (!normalized || items.some(function(item) {
+            return String(item.detail || '').replace(/\s+/g, ' ').trim().toLowerCase().includes(normalized);
+          })) return;
+          items.push({
+            key: 'quota error',
+            title: 'Quota check failed',
+            detail: previewText(message, 600) + ' Quota values may be unavailable or out of date.',
+            fullError: message
+          });
+        });
+        var maxQuota = quotaError ? 0 : maxAccountQuotaPercent(provider, account, quota);
         if (maxQuota >= 75) {
           items.push({
             key: 'near quota',
@@ -7706,6 +7836,47 @@ async fn dashboard() -> impl IntoResponse {
           renderDashboardSnapshot();
         });
         refreshCustomModels();
+      }
+      function openAccountLabelEditor(provider, accountKey, currentLabel) {
+        closeAccountActionMenus();
+        dashboardState.accountLabelEditing = {provider: provider, account_key: accountKey};
+        document.getElementById('accountLabelInput').value = currentLabel || '';
+        document.getElementById('accountLabelStatus').textContent = '';
+        openModal('accountLabelModal');
+      }
+      async function submitAccountLabelForm(event) {
+        event.preventDefault();
+        var editing = dashboardState.accountLabelEditing;
+        if (!editing) return;
+        var input = document.getElementById('accountLabelInput');
+        var status = document.getElementById('accountLabelStatus');
+        var save = document.getElementById('accountLabelSave');
+        save.disabled = true;
+        status.textContent = 'Saving label…';
+        try {
+          var response = await adminFetch('/admin/account-labels', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({
+              provider: editing.provider,
+              account_key: editing.account_key,
+              label: input.value.trim()
+            })
+          });
+          if (!response) return;
+          var data = await response.json();
+          if (!response.ok || !data.ok) throw new Error(data.message || 'Could not save account label');
+          dashboardState.accountLabels = data.labels || {};
+          if (dashboardSnapshot) dashboardSnapshot.account_labels = dashboardState.accountLabels;
+          dashboardState.accountLabelEditing = null;
+          closeModal('accountLabelModal');
+          refreshCredentialViews();
+          notify('Account label updated', 'success');
+        } catch (error) {
+          status.textContent = error && error.message ? error.message : 'Could not save account label';
+        } finally {
+          save.disabled = false;
+        }
       }
       function accountActionMenuId(fileName) {
         var value = String(fileName || '');
@@ -7948,7 +8119,8 @@ async fn dashboard() -> impl IntoResponse {
           '/compatible/accounts.json': providers.compatible,
           '/compatible/quota.json': quotas.compatible,
           '/glm/quota.json': quotas.glm,
-          '/admin/account-routing': dashboardSnapshot.account_routing
+          '/admin/account-routing': dashboardSnapshot.account_routing,
+          '/admin/account-labels': {ok: true, labels: dashboardSnapshot.account_labels || {}}
         };
         return routeMap[url];
       }
@@ -8264,6 +8436,10 @@ async fn dashboard() -> impl IntoResponse {
             } else {
               hint = 'Not reported';
             }
+            if (l.used_text != null && l.limit_text != null) {
+              hint += ' · ' + String(l.used_text) + '/' + String(l.limit_text);
+              if (l.remaining_text != null) hint += ' (' + String(l.remaining_text) + ' left)';
+            }
             if (l.reset_label || l.reset_at) hint += ' · ' + (l.reset_label || l.reset_at);
             bars += renderProgressBar(label, hint, pct);
           });
@@ -8311,7 +8487,7 @@ async fn dashboard() -> impl IntoResponse {
           // cards do. Surface that limitation once at the bottom of the
           // per-kind block instead of leaving the user wondering.
           noteLines.push('xAI OAuth does not expose reset time; quota resets on an opaque schedule.');
-          if (quota.status_msg) noteLines.push(quota.status_msg);
+          if (quotaStatusText(quota) && !quotaMessageIsError(quotaStatusText(quota))) noteLines.push(quotaStatusText(quota));
           bars += '<details class="quota-notes muted"><summary>Quota notes</summary>'
             + noteLines.map(function(line) { return '<div class="quota-cost-line">' + escapeHtml(line) + '</div>'; }).join('')
             + '</details>';
@@ -8334,14 +8510,13 @@ async fn dashboard() -> impl IntoResponse {
           bars += renderProgressBar('Weekly window', wkHint, wkPct);
         }
         // Balance tile: providers expose a balances list when they have a
-        // balance endpoint (DeepSeek, GLM api_usage when Z.AI exposes one).
+        // balance endpoint (DeepSeek and GLM PAYG on api.z.ai).
         // When balances is empty but a balance_note is present, we still
         // render a tile so the dashboard surfaces the precise reason
-        // (e.g. Z.AI does not expose a public balance endpoint for
-        // pay-as-you-go keys) instead of leaving the account looking
+        // (e.g. Z.AI did not report a balance for this key) instead of leaving the account looking
         // identical to providers that don't track balance at all.
         var hasBalances = quota.balances && quota.balances.length;
-        var hasBalanceNote = !!quota.balance_note;
+        var hasBalanceNote = !!quota.balance_note && !quotaMessageIsError(quota.balance_note);
         if (hasBalances || hasBalanceNote) {
           var accountType = options && options.provider ? String(options.provider).toLowerCase() : '';
           var balanceHtml = '';
@@ -8374,13 +8549,13 @@ async fn dashboard() -> impl IntoResponse {
               ? 'Balance'
               : ('Balance (' + (accountType === 'glm' ? 'api_usage' : accountType || 'account') + ')');
             bars += '<div class="quota-balance-block">'
-              + '<div class="quota-balance-label">' + escapeHtml(tileLabel) + '</div>'
+              + (hasBalances ? '' : '<div class="quota-balance-label">' + escapeHtml(tileLabel) + '</div>')
               + balanceHtml
               + '</div>';
           }
         }
-        if (quota.status_msg && !quota.kinds && !(hasBalances || hasBalanceNote)) {
-          bars += '<div class="muted quota-status">' + escapeHtml(quota.status_msg) + '</div>';
+        if (quotaStatusText(quota) && !quotaMessageIsError(quotaStatusText(quota)) && !quota.kinds && !(hasBalances || hasBalanceNote)) {
+          bars += '<div class="muted quota-status">' + escapeHtml(quotaStatusText(quota)) + '</div>';
         }
         return bars ? '<div class="card-quota">' + bars + '</div>' : '';
       }
@@ -8400,21 +8575,12 @@ async fn dashboard() -> impl IntoResponse {
           : credits.balance != null && credits.balance !== '' ? (credits.estimated === true ? '≈ ' : '') + String(credits.balance) + currency
           : credits.has_credits === false ? 'No credits available'
           : credits.has_credits === true ? 'Available; balance not reported' : 'Not reported';
-        var rows = [['Available credits', balance]];
-        if (typeof credits.enabled === 'boolean') rows.push(['Usage credits', credits.enabled ? 'Enabled' : 'Disabled']);
-        if (credits.used != null) rows.push(['Credits used', String(credits.used) + currency]);
-        if (credits.monthly_limit != null) rows.push(['Credit spend limit', String(credits.monthly_limit) + currency]);
-        if (credits.cash_balance != null) rows.push(['Cash balance', String(credits.cash_balance) + currency]);
-        if (credits.credit_limit != null) rows.push(['Credit limit', String(credits.credit_limit) + currency]);
-        if (credits.note) rows.push(['Credit note', credits.note]);
-        return '<div class="quota-balance-block">' + rows.map(function(row) {
-          return '<div class="quota-status"><strong>' + escapeHtml(row[0]) + ':</strong> ' + escapeHtml(row[1]) + '</div>';
-        }).join('') + '</div>';
+        return '<div class="quota-balance-block"><div class="quota-status"><strong>Available credits:</strong> ' + escapeHtml(balance) + '</div></div>';
       }
       function renderCodexResetCredits(a, quota, provider) {
         provider = provider || 'codex';
         var summary = quota && quota.rate_limit_reset_credits;
-        if (!summary) return provider === 'claude' ? '<div class="muted quota-status">Reset limits: not reported by Claude for this account.</div>' : (quota ? '<div class="muted quota-status">Reset credits: temporarily unavailable.</div>' : '');
+        if (!summary) return provider === 'claude' ? '<div class="muted quota-status">Reset limits: not reported by Claude for this account.</div>' : '';
         var label = accountLabel(a);
         var fileArg = escapeHtml(jsString(a && a.file_name || ''));
         var labelArg = escapeHtml(jsString(label));
@@ -8434,9 +8600,7 @@ async fn dashboard() -> impl IntoResponse {
         var blocked = provider === 'codex'
           ? (!!action && !retryableManual) || !!(quota && quota.reset_credit_action_unavailable)
           : action && (action.state === 'submitted' || action.state === 'manual_review');
-        if (provider === 'codex' && quota && quota.reset_credit_action_unavailable) {
-          html += '<div class="quota-status">Reset history is temporarily unavailable. Try again later.</div>';
-        } else if (provider === 'codex' && action) {
+        if (provider === 'codex' && action) {
           var stateLabel = String(action.state || '').replaceAll('_', ' ');
           html += '<div class="quota-status">Previous reset: ' + escapeHtml(stateLabel) + ' · ' + escapeHtml(action.updated_at || '') + '.</div>';
           if (action.state === 'manual_review') {
@@ -8517,15 +8681,7 @@ async fn dashboard() -> impl IntoResponse {
           + label
           + '</span>';
       }
-      function renderAttentionBadge(provider, a) {
-        const reasons = accountAttentionReasons({ provider: provider, account: a }).filter(function(reason) {
-          return reason !== 'disabled';
-        });
-        if (!reasons.length) return '';
-        const label = reasons.join(' / ');
-        const title = 'Attention: ' + label;
-        return '<span class="attention-account-badge" title="' + escapeHtml(title) + '" aria-label="' + escapeHtml(title) + '">' + escapeHtml(label) + '</span>';
-      }
+      function renderAttentionBadge() { return ''; }
       function renderPriorityBadge(provider, a) {
         if (!isPriorityAccount(provider, a)) return '';
         return '<span class="account-state enabled" title="Priority routing" aria-label="Priority routing">Priority</span>';
@@ -8541,16 +8697,21 @@ async fn dashboard() -> impl IntoResponse {
       }
       function renderAccountHeader(title, provider, a) {
         return renderCardHeader(
-          title,
-          renderAccountState(a) + renderPriorityBadge(provider, a) + renderAttentionBadge(provider, a),
+          accountDisplayLabel(provider, a, title),
+          renderAccountState(a) + renderPriorityBadge(provider, a),
           renderAccountActions(provider, a)
         );
+      }
+      function accountDisplayLabel(provider, a, fallback) {
+        var key = priorityAccountKey(provider, a);
+        var saved = dashboardState.accountLabels && dashboardState.accountLabels[key];
+        return saved || fallback || accountLabel(a);
       }
       function renderAccountActions(provider, a) {
         if (!a) {
           return '';
         }
-        const label = accountLabel(a);
+        const label = accountDisplayLabel(provider, a, accountLabel(a));
         const isEnabled = a.enabled !== false;
         const isCooldown = isEnabled && a.runtime && String(a.runtime.status || '').toLowerCase() === 'cooldown';
         const toggleLabel = isEnabled ? 'Disable' : 'Enable';
@@ -8571,8 +8732,9 @@ async fn dashboard() -> impl IntoResponse {
           ? '<button type="button" role="menuitem" aria-label="' + escapeHtml((isPriority ? 'Remove priority from ' : 'Use first ') + label) + '" onclick="toggleAccountPriority(' + providerArg + ', ' + accountKeyArg + ', ' + (isPriority ? 'false' : 'true') + ')" class="mini-btn action-btn">' + (isPriority ? 'Remove priority' : 'Use first') + '</button>'
           : '';
         const refreshAction = '<button type="button" role="menuitem" aria-label="' + escapeHtml('Refresh models and quota for ' + label) + '" onclick="refreshModelCatalog(' + providerArg + ', ' + (hasFile ? fileArg : "''") + ')" class="mini-btn action-btn">Refresh models + quota</button>';
-        const editAction = hasFile && provider === 'compatible'
-          ? '<button type="button" role="menuitem" aria-label="' + escapeHtml('Edit ' + label) + '" data-edit-compatible="' + escapeHtml(a.file_name) + '" onclick="openCompatibleAccount(' + fileArg + ')" class="mini-btn action-btn">Edit</button>'
+        const editLabelAction = '<button type="button" role="menuitem" aria-label="' + escapeHtml('Edit label for ' + label) + '" data-edit-account-label="' + escapeHtml(accountKey) + '" onclick="openAccountLabelEditor(' + providerArg + ', ' + accountKeyArg + ', ' + labelArg + ')" class="mini-btn action-btn">Edit</button>';
+        const editSettingsAction = hasFile && provider === 'compatible'
+          ? '<button type="button" role="menuitem" aria-label="Edit API settings for ' + escapeHtml(label) + '" data-edit-compatible="' + escapeHtml(a.file_name) + '" onclick="openCompatibleAccount(' + fileArg + ')" class="mini-btn action-btn">API settings</button>'
           : '';
         const forceEnableAction = hasFile && isCooldown
           ? '<button type="button" role="menuitem" aria-label="' + escapeHtml('Force enable ' + label) + '" onclick="toggleCred(' + fileArg + ', true, ' + labelArg + ')" class="mini-btn action-btn is-enabled">Force enable</button>'
@@ -8584,7 +8746,8 @@ async fn dashboard() -> impl IntoResponse {
         return '<span class="account-menu-wrap">'
           + '<button type="button" class="mini-btn account-menu-button" aria-label="' + escapeHtml('Open actions for ' + label) + '" aria-haspopup="menu" aria-expanded="false" aria-controls="' + escapeHtml(menuId) + '" onclick="toggleAccountActionMenu(event, ' + menuArg + ')">&#8942;</button>'
           + '<span id="' + escapeHtml(menuId) + '" class="account-action-menu" role="menu" hidden onclick="event.stopPropagation()">'
-          + editAction
+          + editLabelAction
+          + editSettingsAction
           + refreshAction
           + priorityAction
           + forceEnableAction
@@ -8641,21 +8804,33 @@ async fn dashboard() -> impl IntoResponse {
           + rows.join('')
           + '</div></details>';
       }
-      function renderAttentionDetails(provider, a, fallbackKey) {
+      function renderAttentionItem(item) {
+        var rawError = String(item.fullError || '');
+        var fullError = rawError.replace(/\s+/g, ' ').trim().length > 600
+          ? '<details class="meta-raw-details"><summary>Full error</summary><pre class="meta-raw-block">' + escapeHtml(rawError) + '</pre></details>' : '';
+        return '<div class="attention-item">'
+          + '<div class="attention-title">' + escapeHtml(item.title) + '</div>'
+          + '<div class="attention-detail">' + escapeHtml(item.detail) + '</div>'
+          + fullError + '</div>';
+      }
+      function renderAttentionDetails(provider, a, fallbackKey, quota) {
         var key = accountDetailStateKey(provider || 'account', a, fallbackKey);
-        var items = accountAttentionItems({ provider: provider, account: a });
+        var items = accountAttentionItems({ provider: provider, account: a, quota: quota });
         var html = '<details class="account-attention-details muted"' + detailToggleAttrs('attention', key) + '><summary>Attention needed <span class="attention-count">(' + items.length + ')</span></summary>';
         if (!items.length) {
-          return html + '<div class="attention-empty">No account attention needed from the available dashboard data.</div></details>';
+          html += '<div class="attention-empty">No account attention needed from the available dashboard data.</div>';
         }
-        html += '<div class="attention-list">';
-        html += items.map(function(item) {
-          return '<div class="attention-item">'
-            + '<div class="attention-title">' + escapeHtml(item.title) + '</div>'
-            + '<div class="attention-detail">' + escapeHtml(item.detail) + '</div>'
-            + '</div>';
-        }).join('');
-        return html + '</div></details>';
+        var quotaError = quotaErrorText(quota === undefined ? quotaForAccount(provider, a) : quota);
+        if (a && a.last_error_message && !hasCurrentError(a)
+            && String(a.last_error_message).replace(/\s+/g, ' ').trim() !== quotaError.replace(/\s+/g, ' ').trim()) {
+          items.push({
+            title: 'Previous recorded error',
+            detail: (a.last_error_at ? formatDashboardDateTime(a.last_error_at, a.last_error_at) + ': ' : '') + previewText(a.last_error_message, 600),
+            fullError: a.last_error_message
+          });
+        }
+        if (items.length) html += '<div class="attention-list">' + items.map(renderAttentionItem).join('') + '</div>';
+        return html + '</details>';
       }
       function renderMetaLine(label, value, code) {
         if (value == null || value === '') return '';
@@ -8702,8 +8877,6 @@ async fn dashboard() -> impl IntoResponse {
         rows.push(renderDateTimeMetaLine('saved token expiry', firstPresent(a, ['expired_at'])));
         rows.push(renderDateTimeMetaLine('copilot token expiry', firstPresent(a, ['copilot_expires_at'])));
         rows.push(renderDateTimeMetaLine('last success', firstPresent(a, ['last_success_at'])));
-        rows.push(renderDateTimeMetaLine('last error', firstPresent(a, ['last_error_at'])));
-        rows.push(renderLongMetaLine('last error detail', firstPresent(a, ['last_error_message'])));
         rows.push(renderMetaLine('user id', firstPresent(a, ['user_id']), true));
         rows.push(renderMetaLine('team id', a && a.team_id ? a.team_id + (a.team_blocked ? ' (blocked)' : '') : '', true));
         rows.push(renderMetaLine('zdr', firstPresent(a, ['zdr_status']), true));
@@ -8823,7 +8996,7 @@ async fn dashboard() -> impl IntoResponse {
           : '';
       }
       function accountUsagePills(a) {
-        return [['requests','req'], ['errors','err'], ['prompt_total','prompt'],
+        return [['requests','req'], ['prompt_total','prompt'],
           ['input_tokens','in tok'], ['output_tokens','out tok'], ['total_tokens','total tok'],
           ['cache_tokens','cache tok'], ['reasoning_tokens','reason tok']].map(function(item) {
           return '<span class="stat-pill"><span class="stat-pill-value">' + formatNumber(a[item[0]]) + '</span><span class="stat-pill-label">' + item[1] + '</span></span>';
@@ -8841,7 +9014,7 @@ async fn dashboard() -> impl IntoResponse {
           + renderCodexResetCredits(a, quota)
           + renderAccountModels(a, quota, 'codex', key)
           + renderMetaDetails(connectionRows('codex', a, quota), 'Connection details', 'codex', a, key)
-          + renderAttentionDetails('codex', a, key)
+          + renderAttentionDetails('codex', a, key, quota)
           + '</div>';
       }
       async function refresh() {
@@ -8885,7 +9058,7 @@ async fn dashboard() -> impl IntoResponse {
           + renderQuotaBars(quota, { provider: provider, key: key })
           + renderAccountModels(a, quota, provider, key)
           + renderMetaDetails(connectionRows(provider, a, quota), 'Connection details', provider, a, key)
-          + renderAttentionDetails(provider, a, key)
+          + renderAttentionDetails(provider, a, key, quota)
           + '</div>';
       }
       function buildQwenCard(a, quota) {
@@ -8899,7 +9072,7 @@ async fn dashboard() -> impl IntoResponse {
           + renderQuotaBars(quota, { provider: 'qwen', key: a.file_name || a.label || a.email || a.account_id || '' })
           + renderAccountModels(a, quota, 'qwen', a.file_name || a.label || a.email || a.account_id || '')
           + renderMetaDetails(connectionRows('qwen', a, quota), 'Connection details', 'qwen', a, a.file_name || a.label || a.email || a.account_id || '')
-          + renderAttentionDetails('qwen', a, a.file_name || a.label || a.email || a.account_id || '')
+          + renderAttentionDetails('qwen', a, a.file_name || a.label || a.email || a.account_id || '', quota)
           + '</div>';
       }
       function buildGrokCard(a, quota) {
@@ -8947,7 +9120,7 @@ async fn dashboard() -> impl IntoResponse {
           + '<div class="stat-pills">' + usage + '</div>'
           + renderQuotaBars(quotaPayload, { provider: 'grok', key: a.file_name || a.label || a.email || a.account_id || '' })
           + renderMetaDetails(connectionRows('grok', a, quota), 'Connection details', 'grok', a, a.file_name || a.label || a.email || a.account_id || '')
-          + renderAttentionDetails('grok', a, a.file_name || a.label || a.email || a.account_id || '')
+          + renderAttentionDetails('grok', a, a.file_name || a.label || a.email || a.account_id || '', quota)
           + renderAccountModels(a, null, 'grok', a.file_name || a.label || a.email || a.account_id || '')
           + '</div>';
       }
@@ -9042,7 +9215,7 @@ async fn dashboard() -> impl IntoResponse {
           + renderQuotaBars(quota, { provider: 'minimax', key: a.file_name || a.label || a.account_id || '' })
           + renderAccountModels(a, quota, 'minimax', a.file_name || a.label || a.account_id || '')
           + renderMetaDetails(connectionRows('minimax', a, quota), 'Connection details', 'minimax', a, a.file_name || a.label || a.account_id || '')
-          + renderAttentionDetails('minimax', a, a.file_name || a.label || a.account_id || '')
+          + renderAttentionDetails('minimax', a, a.file_name || a.label || a.account_id || '', quota)
           + '</div>';
       }
       let lastMiniMaxQuota = new Map();
@@ -9082,7 +9255,7 @@ async fn dashboard() -> impl IntoResponse {
           + renderQuotaBars(quota, { provider: 'copilot', key: a.file_name || a.label || a.login || a.account_id || '' })
           + renderAccountModels(a, quota, 'copilot', a.file_name || a.label || a.login || a.account_id || '')
           + renderMetaDetails(connectionRows('copilot', a, quota), 'Connection details', 'copilot', a, a.file_name || a.label || a.login || a.account_id || '')
-          + renderAttentionDetails('copilot', a, a.file_name || a.label || a.login || a.account_id || '')
+          + renderAttentionDetails('copilot', a, a.file_name || a.label || a.login || a.account_id || '', quota)
           + '</div>';
       }
       async function refreshCopilotAccounts() {
@@ -9125,7 +9298,7 @@ async fn dashboard() -> impl IntoResponse {
           + renderCodexResetCredits(a, quota, 'claude')
           + renderAccountModels(a, quota, 'claude', a.file_name || a.label || a.organization_uuid || a.account_id || '')
           + renderMetaDetails(connectionRows('claude', a, quota), 'Connection details', 'claude', a, a.file_name || a.label || a.organization_uuid || a.account_id || '')
-          + renderAttentionDetails('claude', a, a.file_name || a.label || a.organization_uuid || a.account_id || '')
+          + renderAttentionDetails('claude', a, a.file_name || a.label || a.organization_uuid || a.account_id || '', quota)
           + '</div>';
       }
       async function refreshClaudeAccounts() {
@@ -9168,7 +9341,7 @@ async fn dashboard() -> impl IntoResponse {
           + renderQuotaBars(quota, { provider: 'glm', key: a.file_name || a.label || a.account_id || '' })
           + renderAccountModels(a, quota, 'glm', a.file_name || a.label || a.account_id || '')
           + renderMetaDetails(connectionRows('glm', a, quota), 'Connection details', 'glm', a, a.file_name || a.label || a.account_id || '')
-          + renderAttentionDetails('glm', a, a.file_name || a.label || a.account_id || '')
+          + renderAttentionDetails('glm', a, a.file_name || a.label || a.account_id || '', quota)
           + '</div>';
       }
       async function refreshGlmAccounts() {
@@ -10015,7 +10188,7 @@ async fn dashboard() -> impl IntoResponse {
       function renderProviderCards(provider, cardsId, badgeId, accounts, cards, emptyText, extraQuota) {
         const quota = dashboardState.quotas[provider];
         const quotaValue = quota instanceof Map ? Array.from(quota.entries()) : quota;
-        const signature = JSON.stringify({ accounts: accounts, quota: quotaValue, extraQuota: extraQuota });
+        const signature = JSON.stringify({ accounts: accounts, quota: quotaValue, extraQuota: extraQuota, labels: dashboardState.accountLabels });
         if (providerCardSignatures.get(provider) === signature) return;
         providerCardSignatures.set(provider, signature);
         document.getElementById(cardsId).innerHTML = cards || '<div class="empty-state">' + emptyText + '</div>';
@@ -10051,7 +10224,7 @@ async fn dashboard() -> impl IntoResponse {
         var cards = accounts.map(function(a) {
           // Per-card quota lookup: prefer the per-account key, but fall back
           // to any snapshot we have so the live overlay still shows up.
-          var q = lastGrokQuota.get(grokQuotaKey(a)) || quotaSnap;
+          var q = lastGrokQuota.get(grokQuotaKey(a)) || (accounts.length === 1 ? quotaSnap : null);
           return buildGrokCard(a, q);
         }).join('');
         renderProviderCards('grok', 'grokCards', 'grokBadgeCount', accounts, cards, 'No Grok accounts');
@@ -11097,6 +11270,8 @@ async fn dashboard() -> impl IntoResponse {
       });
       document.getElementById('confirmActionApproveBtn').addEventListener('click', approveCredentialAction);
       document.getElementById('confirmActionRejectBtn').addEventListener('click', closeCredentialActionConfirm);
+      document.getElementById('accountLabelForm').addEventListener('submit', submitAccountLabelForm);
+      document.getElementById('accountLabelCancel').addEventListener('click', function() { closeModal('accountLabelModal'); });
       document.getElementById('confirmActionModal').addEventListener('click', function(e) {
         if (e.target.id === 'confirmActionModal') {
           closeCredentialActionConfirm();
@@ -11997,6 +12172,9 @@ async fn dashboard() -> impl IntoResponse {
         if (provider === 'claude') refreshClaudeQuota(); else refreshQuota();
       }
       function renderDashboardSnapshot() {
+        if (dashboardSnapshot) {
+          dashboardState.accountLabels = dashboardSnapshot.account_labels || {};
+        }
         if (dashboardSnapshot && dashboardSnapshot.account_routing) {
           var routing = dashboardSnapshot.account_routing;
           dashboardState.accountRouting = routing.settings || { providers: {} };
@@ -13188,7 +13366,8 @@ async fn dashboard_snapshot_route(State(state): State<AppState>, headers: Header
             "ok": true,
             "settings": account_routing_public_json(&state),
             "accounts": notification_account_options(&state)
-        }
+        },
+        "account_labels": state.account_labels.lock().unwrap().clone()
     }))
     .into_response()
 }
@@ -14975,6 +15154,134 @@ fn account_routing_settings_path(cfg: &Config) -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
         .join("account-routing.json")
+}
+
+fn account_labels_path(cfg: &Config) -> PathBuf {
+    cfg.auth_dir
+        .as_deref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("account-labels.json")
+}
+
+fn load_account_labels(cfg: &Config) -> HashMap<String, String> {
+    let path = account_labels_path(cfg);
+    let Ok(data) = std::fs::read(path) else {
+        return HashMap::new();
+    };
+    serde_json::from_slice::<HashMap<String, String>>(&data)
+        .map(|labels| {
+            labels
+                .into_iter()
+                .filter_map(|(key, label)| {
+                    let label = label.trim();
+                    (!key.trim().is_empty() && !label.is_empty() && label.len() <= 160)
+                        .then(|| (key, label.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn account_label_provider_key(provider: &str) -> Option<&'static str> {
+    match normalize_routing_provider(provider)? {
+        "antigravity" => Some("agw"),
+        "codex" => Some("codex"),
+        "gemini" => Some("gemini"),
+        "qwen" => Some("qwen"),
+        "deepseek" => Some("deepseek"),
+        "grok" => Some("grok"),
+        "minimax" => Some("minimax"),
+        "copilot" => Some("copilot"),
+        "claude" => Some("claude"),
+        "glm" => Some("glm"),
+        "compatible" => Some("compatible"),
+        _ => None,
+    }
+}
+
+fn persist_account_labels(cfg: &Config, labels: &HashMap<String, String>) -> Result<(), String> {
+    let value = serde_json::to_value(labels).map_err(|err| err.to_string())?;
+    target::atomic_write_json(&account_labels_path(cfg), &value)
+}
+
+fn account_label_key_exists(state: &AppState, provider: &str, account_key: &str) -> bool {
+    let Some(provider) = account_label_provider_key(provider) else {
+        return false;
+    };
+    notification_account_options(state)
+        .iter()
+        .any(|account| account.provider == provider && account.key == account_key)
+}
+
+async fn admin_account_labels_get(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(response) = require_admin_session_json(&state, &headers) {
+        return response;
+    }
+    axum::Json(serde_json::json!({
+        "ok": true,
+        "labels": state.account_labels.lock().unwrap().clone()
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct AccountLabelUpdateRequest {
+    provider: String,
+    account_key: String,
+    label: String,
+}
+
+async fn admin_account_labels_post(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<AccountLabelUpdateRequest>,
+) -> Response {
+    if let Some(response) = require_admin_session_json(&state, &headers) {
+        return response;
+    }
+
+    let label = payload.label.trim();
+    if label.is_empty() || label.chars().count() > 80 || label.chars().any(char::is_control) {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({
+                "ok": false,
+                "message": "label must contain 1 to 80 visible characters"
+            })),
+        )
+            .into_response();
+    }
+    if payload.account_key.trim().is_empty()
+        || payload.account_key.len() > 1024
+        || !account_label_key_exists(&state, &payload.provider, &payload.account_key)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({
+                "ok": false,
+                "message": "account is not available for editing"
+            })),
+        )
+            .into_response();
+    }
+
+    let mut labels = state.account_labels.lock().unwrap();
+    let mut updated = labels.clone();
+    updated.insert(payload.account_key, label.to_string());
+    if let Err(err) = persist_account_labels(&state.cfg, &updated) {
+        error!("failed to save account labels: {}", err);
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({
+                "ok": false,
+                "message": "failed to save account label"
+            })),
+        )
+            .into_response();
+    }
+    *labels = updated.clone();
+    axum::Json(serde_json::json!({"ok": true, "labels": updated})).into_response()
 }
 
 fn load_account_routing_settings(cfg: &Config) -> AccountRoutingSettings {
