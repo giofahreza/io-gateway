@@ -17728,12 +17728,13 @@ async fn proxy(
             );
         }
     };
-    // Chat completions for Responses-only providers are converted in both
-    // directions around the provider request.
+    // Providers routed internally through Responses must return to the
+    // Chat Completions response shape expected by this V1 endpoint. GLM and
+    // Compatible retain their native Chat handlers, which keep this path.
     let bridges_chat_completions =
-        matches!(routed.target, TargetModel::Codex | TargetModel::MiniMax)
-            && matches!(source_api, SourceApi::V1)
-            && normalize_v1_path(&raw_path) == "chat/completions";
+        matches!(source_api, SourceApi::V1)
+            && normalize_v1_path(&raw_path) == "chat/completions"
+            && routed.upstream_path == "responses";
     let response = proxy_routed(
         state,
         method,

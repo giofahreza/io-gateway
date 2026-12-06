@@ -60,26 +60,39 @@ pub fn route_to_target(
         provider::validate_provider_prefix_in_body(&body)?;
         let target =
             provider::target_from_request_body(&body).unwrap_or(crate::source::TargetModel::Codex);
-        if target != crate::source::TargetModel::Codex {
-            if target == crate::source::TargetModel::MiniMax {
-                // MiniMax's native Responses endpoint expects `input`, while
-                // OpenAI Chat Completions clients send `messages`.
-                return Ok(provider::convert(
-                    target,
-                    "responses".to_string(),
-                    uri,
-                    chat_bridge::request_body(body),
-                ));
-            }
+        if matches!(
+            target,
+            crate::source::TargetModel::Glm | crate::source::TargetModel::Compatible
+        ) {
+            // These adapters have native Chat Completions dispatch and already
+            // return Chat Completions-shaped responses.
             return Ok(provider::convert(target, upstream_path, uri, body));
         }
-        // The Codex backend has no chat completions endpoint; use Responses.
-        return Ok(codex::convert(
+
+        // All other provider adapters use Responses internally. Convert both
+        // the request path and body so the selected adapter receives the
+        // protocol it implements; the outer handler converts its response
+        // back to Chat Completions.
+        let body = chat_bridge::request_body(body);
+        let body = if target == crate::source::TargetModel::MiniMax {
+            crate::source::stringify_responses_input_arguments(body)
+        } else {
+            body
+        };
+        if target == crate::source::TargetModel::Codex {
+            return Ok(codex::convert(
+                "responses".to_string(),
+                uri,
+                method,
+                headers,
+                body,
+            ));
+        }
+        return Ok(provider::convert(
+            target,
             "responses".to_string(),
             uri,
-            method,
-            headers,
-            chat_bridge::request_body(body),
+            body,
         ));
     }
 
