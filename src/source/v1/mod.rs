@@ -3,6 +3,7 @@ use bytes::Bytes;
 
 use crate::source::{RouteError, RoutedRequest};
 
+pub mod chat_bridge;
 pub mod codex;
 pub mod multimodal;
 pub mod provider;
@@ -60,8 +61,26 @@ pub fn route_to_target(
         let target =
             provider::target_from_request_body(&body).unwrap_or(crate::source::TargetModel::Codex);
         if target != crate::source::TargetModel::Codex {
+            if target == crate::source::TargetModel::MiniMax {
+                // MiniMax's native Responses endpoint expects `input`, while
+                // OpenAI Chat Completions clients send `messages`.
+                return Ok(provider::convert(
+                    target,
+                    "responses".to_string(),
+                    uri,
+                    chat_bridge::request_body(body),
+                ));
+            }
             return Ok(provider::convert(target, upstream_path, uri, body));
         }
+        // The Codex backend has no chat completions endpoint; use Responses.
+        return Ok(codex::convert(
+            "responses".to_string(),
+            uri,
+            method,
+            headers,
+            chat_bridge::request_body(body),
+        ));
     }
 
     if (upstream_path == "images/generations" || upstream_path == "videos/generations")
@@ -268,6 +287,29 @@ mod tests {
         assert_eq!(routed.upstream_path, "chat/completions");
         let body: serde_json::Value = serde_json::from_slice(&routed.upstream_body).unwrap();
         assert_eq!(body["model"], "glm-5.2");
+    }
+
+    #[test]
+    fn route_to_target_bridges_codex_chat_completions_to_responses() {
+        let uri: Uri = "/v1/chat/completions".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("content-type", "application/json".parse().unwrap());
+        let body = Bytes::from_static(
+            br#"{"model":"cod:gpt-5.6-luna","messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        let routed =
+            route_to_target("/v1/chat/completions", &uri, &Method::POST, &headers, body).unwrap();
+
+        assert_eq!(routed.target, crate::source::TargetModel::Codex);
+        assert_eq!(routed.upstream_path, "responses");
+        assert!(matches!(
+            routed.response_mode,
+            crate::source::ResponseMode::SseToJson
+        ));
+        let body: serde_json::Value = serde_json::from_slice(&routed.upstream_body).unwrap();
+        assert_eq!(body["model"], "gpt-5.6-luna");
+        assert_eq!(body["input"][0]["content"][0]["text"], "hi");
+        assert!(body.get("messages").is_none());
     }
 
     #[test]

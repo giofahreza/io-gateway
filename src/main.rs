@@ -17728,6 +17728,43 @@ async fn proxy(
             );
         }
     };
+    // Chat completions for Responses-only providers are converted in both
+    // directions around the provider request.
+    let bridges_chat_completions =
+        matches!(routed.target, TargetModel::Codex | TargetModel::MiniMax)
+            && matches!(source_api, SourceApi::V1)
+            && normalize_v1_path(&raw_path) == "chat/completions";
+    let response = proxy_routed(
+        state,
+        method,
+        headers,
+        uri,
+        raw_path,
+        source_api,
+        authenticated,
+        has_unmeasurable_content_encoding,
+        routed,
+    )
+    .await;
+    if bridges_chat_completions {
+        source::v1::chat_bridge::convert_response(response).await
+    } else {
+        response
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn proxy_routed(
+    mut state: AppState,
+    method: Method,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+    raw_path: String,
+    source_api: SourceApi,
+    authenticated: AuthenticatedApiKey,
+    has_unmeasurable_content_encoding: bool,
+    routed: RoutedRequest,
+) -> Response {
     if let Some(provider) = target_provider_access_key(routed.target) {
         if !authenticated.access.allows_provider(provider) {
             queue_api_key_local_policy_denial(
