@@ -284,7 +284,7 @@ not the process working directory.
 - With the cap disabled, request bodies are still buffered in memory. Provider and
   reverse-proxy limits apply independently. Concurrent requests default to 128.
 - Upstream connect, per-read/stream-idle, and first SSE event timeouts default to 10, 120, and 45 seconds.
-- Usage history is stored in SQLite WAL mode. Existing `gateway-usage-history.jsonl` data is imported once, then bounded by the configured retention and entry limits.
+- Usage history is stored in SQLite WAL mode. Existing `gateway-usage-history.jsonl` data is imported once. Usage and user-prompt history are bounded by the configured retention and entry limits.
 - OAuth provider configs are optional; built-in defaults are used when omitted.
 - `codex_reset_credit_app_server` is optional and off by default. It is the
   explicit local Codex App Server integration used only for earned
@@ -583,7 +583,8 @@ using the full catalog; the discovery view is only for listing model choices.
 | `GET/POST /notifications/settings` | Read or update notification settings |
 | `POST /notifications/test` | Send a test notification |
 | `GET /usage/summary.json` | Aggregate usage summary |
-| `GET /usage/history.json` | Time-bucketed usage history |
+| `GET /usage/history.json` | Per-request usage history |
+| `GET /usage/user-prompts.json` | Stored user text filtered by the Context Usage time, provider, account, API key, and model selections; configured admin login and session required |
 | `GET /usage/context-history.json` | Per-request context history |
 | `GET /custom-models.json` | List all custom model aliases |
 | `POST /custom-models/save` | Create or replace a custom model alias |
@@ -1589,6 +1590,58 @@ curl 'http://127.0.0.1:8319/usage/context-history.json?hours=24&provider=codex&a
 curl 'http://127.0.0.1:8319/usage/context-history.json?start_at=2026-01-01T00%3A00%3A00Z&end_at=2026-01-02T00%3A00%3A00Z' \
   -b "$ADMIN_COOKIE"
 ```
+
+### Stored user prompts
+
+The gateway retains recognized user text from requests authenticated with an
+API key that has a registry ID, including managed keys and the legacy
+`proxy_api_key`. It extracts user-role message text, Responses `input` text,
+Google `contents` text, and top-level `prompt` strings or string arrays where
+the endpoint accepts them. It excludes system/developer/assistant messages,
+tool calls and results, schemas, and non-text media parts. Each request stores
+up to 64 KiB of text; larger inputs are shortened and marked `truncated`.
+Capture runs before routing and policy checks, so a recognized prompt may be
+stored even when the generation request is later rejected. Requests without a
+registry API key ID, compressed bodies, and bodies without recognized user
+text are not stored.
+
+Prompt text is stored in plaintext in the separate
+`auth_dir/user-prompt-history/gateway-user-prompt-history.sqlite3` database.
+The prompt-history directory and SQLite files use private permissions on Unix.
+Restrict access to `auth_dir` and its backups. The prompt store uses
+`history_retention_days` and `history_max_entries` (30 days
+and 200,000 records by default). Retention removes rows from the live database;
+it does not securely erase copies in backups or previous SQLite WAL pages. To
+retrieve prompts, enable and configure administrator login and use an admin
+session. Prompt writes use the persistence worker; database write failures are
+logged. The dashboard's **See prompt history** button sends the active Context
+Usage filters to the prompt endpoint. The endpoint accepts optional JSON arrays
+in `providers`, `api_key_ids`, `account_options`, and `model_options`, along with
+RFC3339 `start_at` and `end_at` bounds. Account and model values are paired with
+their provider, and all selected filter groups must match the same recorded
+provider/account route. Omitting `api_key_id` and `api_key_ids` includes all
+keys, as it does in the Context Usage chart. Prompt time bounds use request
+arrival time, while Context Usage totals are recorded when usage is settled, so
+a request near a time-range boundary can appear in only one view. Prompt
+history may also include requests that were later rejected or failed. The
+endpoint returns the newest 20 matching records by default, accepts a `limit`
+from 1 to 50, and reports
+`has_more`. To fetch an older page, pass `before_id` using the smallest `id`
+from the previous page:
+
+```bash
+curl 'http://127.0.0.1:8319/usage/user-prompts.json?api_key_id=KEY_ID&limit=20' \
+  -b "$ADMIN_COOKIE"
+
+# Fetch the next older page using the smallest record id from the first page
+curl 'http://127.0.0.1:8319/usage/user-prompts.json?api_key_id=KEY_ID&limit=20&before_id=RECORD_ID' \
+  -b "$ADMIN_COOKIE"
+```
+
+Each record includes its record ID, unique prompt-history request ID, time,
+request path, requested model, every provider/account route used for the
+request, `user_texts` array, and whether the saved text was truncated. The
+plaintext API key is never used as a query parameter or stored with the prompt.
 
 ---
 

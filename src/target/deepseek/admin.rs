@@ -391,6 +391,7 @@ mod tests {
                 ),
                 api_key_last_used: Arc::new(Mutex::new(HashMap::new())),
                 request_api_key_id: None,
+                request_user_prompt_id: None,
                 request_source_api: crate::SourceApi::V1,
                 request_api_key_budget: None,
                 request_api_key_quota: None,

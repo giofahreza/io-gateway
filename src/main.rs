@@ -42,6 +42,7 @@ mod source;
 mod stats_store;
 mod target;
 mod usage_store;
+mod user_prompt_history;
 pub(crate) use api_key_quota_runtime::reserve_api_key_budgets_for_prepared_dispatch;
 use source::v1::response::{
     model_retrieve_to_openai_json, models_list_to_openai_json, openai_error_body,
@@ -216,6 +217,7 @@ struct AppState {
     api_key_registry: ApiKeyRegistry,
     api_key_last_used: Arc<Mutex<HashMap<String, String>>>,
     request_api_key_id: Option<String>,
+    request_user_prompt_id: Option<String>,
     /// The public protocol that owns this request. Provider adapters use it
     /// when a later retry needs a fresh managed-key budget hold and that hold
     /// is denied before another upstream dispatch.
@@ -2055,6 +2057,8 @@ struct CounterDelta {
 enum PersistenceEvent {
     StatsDirty,
     History(usage_store::UsageHistoryEntry),
+    UserPrompt(user_prompt_history::UserPromptHistoryEntry),
+    UserPromptContext(user_prompt_history::UserPromptContextEntry),
     ApiKeyTouch {
         id: String,
         timestamp: String,
@@ -2113,6 +2117,8 @@ async fn main() {
     // before the persistence worker and listener start accepting new work.
     usage_store::initialize(&cfg)
         .unwrap_or_else(|err| panic!("failed to initialize usage history: {err}"));
+    user_prompt_history::initialize(&cfg)
+        .unwrap_or_else(|err| panic!("failed to initialize user-prompt history: {err}"));
     let disabled = cfg
         .disabled_files
         .clone()
@@ -2253,6 +2259,7 @@ async fn main() {
         api_key_registry,
         api_key_last_used: Arc::new(Mutex::new(HashMap::new())),
         request_api_key_id: None,
+        request_user_prompt_id: None,
         request_source_api: SourceApi::V1,
         request_api_key_budget: None,
         request_api_key_audit: None,
@@ -2425,6 +2432,10 @@ async fn main() {
             any(usage_filter_summary_route),
         )
         .route("/usage/history.json", any(usage_history_route))
+        .route(
+            "/usage/user-prompts.json",
+            axum::routing::get(user_prompt_history_route),
+        )
         .route("/usage/context-history.json", any(context_history_route))
         .route(
             "/usage/context-filter-options.json",
@@ -3866,6 +3877,50 @@ async fn dashboard() -> impl IntoResponse {
       .context-filter-pill button { width: auto; min-width: 34px; height: 34px; padding: 0 9px; color: var(--muted); background: transparent; border: 0; border-radius: 999px; cursor: pointer; font-size: 18px; }
       .context-filter-pill button:hover { color: var(--text); }
       #contextFilterError:empty { display: none; }
+      .context-history-actions {
+        display: flex;
+        align-items: center;
+        justify-content: flex-end;
+        gap: 10px;
+        margin: 0 0 10px;
+      }
+      .context-history-actions .muted { margin: 0; font-size: 12px; }
+      .prompt-history-modal-card { max-width: 980px; }
+      .prompt-history-modal-card > h2 { margin: 0 50px 6px 0; font-size: 20px; }
+      .prompt-history-intro { margin: 0 0 14px; color: var(--muted); line-height: 1.45; }
+      .prompt-history-list { display: grid; gap: 12px; }
+      .prompt-history-entry {
+        min-width: 0;
+        padding: 14px;
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        background: var(--surface-raised);
+      }
+      .prompt-history-entry h3 { margin: 0; font-size: 14px; font-weight: 700; }
+      .prompt-history-entry-meta {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 5px 12px;
+        margin: 7px 0 12px;
+        color: var(--muted);
+        font-size: 12px;
+        overflow-wrap: anywhere;
+      }
+      .prompt-history-text-label { margin: 12px 0 5px; font-size: 12px; color: var(--muted); font-weight: 700; }
+      .prompt-history-text {
+        margin: 0;
+        max-height: 320px;
+        overflow: auto;
+        padding: 10px 12px;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        background: var(--code-bg);
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        font: inherit;
+        line-height: 1.5;
+      }
+      #promptHistoryStatus:empty { display: none; }
       .chart-legend {
         display: flex;
         gap: 10px;
@@ -5561,6 +5616,10 @@ async fn dashboard() -> impl IntoResponse {
         </div>
         <div id="contextFilterPills" class="context-filter-pills" aria-label="Selected filters"></div>
         <p id="contextFilterError" role="status" class="muted"></p>
+        <div class="context-history-actions">
+          <span class="muted">Uses the current time, provider, account, API key, and model filters.</span>
+          <button type="button" id="contextPromptHistoryBtn" class="secondary-button">See prompt history</button>
+        </div>
         <div class="chart-wrap"><canvas id="contextChart"></canvas></div>
       </details>
       <section class="custom-model-section" aria-labelledby="customModelsTitle">
@@ -5703,6 +5762,18 @@ async fn dashboard() -> impl IntoResponse {
         </form>
       </div>
     </div>
+    <div id="promptHistoryModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="promptHistoryTitle" aria-describedby="promptHistoryIntro" aria-hidden="true" style="display:none;">
+      <div class="modal-card prompt-history-modal-card">
+        <h2 id="promptHistoryTitle" tabindex="-1">Prompt history</h2>
+        <p id="promptHistoryIntro" class="prompt-history-intro">User text received by this gateway, filtered by the current Context Usage selection. Times show request arrival; entries may include requests that later failed or were rejected.</p>
+        <p id="promptHistoryStatus" class="muted" role="status" aria-live="polite"></p>
+        <div id="promptHistoryList" class="prompt-history-list"></div>
+        <div class="modal-actions" style="margin-top:14px;">
+          <button type="button" id="promptHistoryLoadMore" class="secondary-button" hidden>Load older prompts</button>
+          <button type="button" id="promptHistoryDone" class="secondary-button">Close</button>
+        </div>
+      </div>
+    </div>
     <script src="/assets/compatible.js?v=qwen-cloud-navigation-2"></script>
     <script>
       let adminAuthEnabled = false;
@@ -5786,6 +5857,7 @@ async fn dashboard() -> impl IntoResponse {
         'appSettingsModal',
         'customModelModal',
         'accountLabelModal',
+        'promptHistoryModal',
         'confirmActionModal'
       ];
       const dashboardState = {
@@ -8046,6 +8118,16 @@ async fn dashboard() -> impl IntoResponse {
         if (!modal) return;
         modal.style.display = 'none';
         modal.setAttribute('aria-hidden', 'true');
+        if (id === 'promptHistoryModal') {
+          promptHistoryRequest += 1;
+          promptHistoryLoading = false;
+          if (!keepBackgroundInactive) {
+            window.setTimeout(function() {
+              const trigger = document.getElementById('contextPromptHistoryBtn');
+              if (trigger) trigger.focus();
+            }, 0);
+          }
+        }
         if (!keepBackgroundInactive && !anyVisibleModal() && !adminGateVisible()) {
           setDashboardInactive(false);
         }
@@ -10694,6 +10776,152 @@ async fn dashboard() -> impl IntoResponse {
           console.error('Context usage refresh failed', error);
         }
       }
+      let promptHistoryRequest = 0;
+      let promptHistoryBeforeId = null;
+      let promptHistoryHasMore = false;
+      let promptHistoryLoading = false;
+      let promptHistoryFilterParams = null;
+      function promptHistoryQueryParams() {
+        const params = contextFilterParams(true);
+        if (contextDates) {
+          params.set('start_at', contextDates.start);
+          params.set('end_at', contextDates.end);
+        } else {
+          const end = new Date();
+          params.set('start_at', new Date(end.getTime() - 24 * 3600000).toISOString());
+          params.set('end_at', end.toISOString());
+        }
+        params.set('limit', '20');
+        return params;
+      }
+      function promptHistorySetStatus(message) {
+        document.getElementById('promptHistoryStatus').textContent = message || '';
+      }
+      function promptHistoryAppendEntry(record) {
+        const article = document.createElement('article');
+        article.className = 'prompt-history-entry';
+        const title = document.createElement('h3');
+        const date = new Date(record.recorded_at);
+        title.textContent = Number.isFinite(date.getTime()) ? date.toLocaleString() : String(record.recorded_at || 'Unknown time');
+        article.appendChild(title);
+
+        const metadata = document.createElement('div');
+        metadata.className = 'prompt-history-entry-meta';
+        const addMeta = function(value) {
+          if (!value) return;
+          const item = document.createElement('span');
+          item.textContent = value;
+          metadata.appendChild(item);
+        };
+        addMeta('API key: ' + contextFilterDisplay('api_key_id', String(record.api_key_id || 'unknown')));
+        addMeta('Request: ' + String(record.request_path || 'unknown'));
+        if (record.model) addMeta('Model: ' + String(record.model));
+        (Array.isArray(record.contexts) ? record.contexts : []).forEach(function(context) {
+          const route = [providerLabels[context.provider] || context.provider, context.account_key, context.model].filter(Boolean).join(' · ');
+          addMeta('Route: ' + route);
+        });
+        if (!record.contexts || !record.contexts.length) {
+          addMeta('Provider/account: unavailable for this request');
+        }
+        article.appendChild(metadata);
+
+        (Array.isArray(record.user_texts) ? record.user_texts : []).forEach(function(text, index) {
+          const label = document.createElement('div');
+          label.className = 'prompt-history-text-label';
+          label.textContent = record.user_texts.length > 1 ? 'User text ' + (index + 1) : 'User text';
+          article.appendChild(label);
+          const body = document.createElement('pre');
+          body.className = 'prompt-history-text';
+          body.textContent = String(text);
+          article.appendChild(body);
+        });
+        if (record.truncated) {
+          const note = document.createElement('p');
+          note.className = 'muted';
+          note.textContent = 'Stored text was truncated at the configured per-request limit.';
+          article.appendChild(note);
+        }
+        document.getElementById('promptHistoryList').appendChild(article);
+      }
+      async function loadPromptHistory(loadMore) {
+        if (promptHistoryLoading || !promptHistoryFilterParams) return;
+        promptHistoryLoading = true;
+        const requestId = ++promptHistoryRequest;
+        const loadMoreButton = document.getElementById('promptHistoryLoadMore');
+        loadMoreButton.disabled = true;
+        promptHistorySetStatus(loadMore ? 'Loading older prompts…' : 'Loading prompt history…');
+        const params = new URLSearchParams(promptHistoryFilterParams.toString());
+        if (loadMore && promptHistoryBeforeId) params.set('before_id', String(promptHistoryBeforeId));
+        try {
+          const response = await adminFetch('/usage/user-prompts.json?' + params.toString(), { cache: 'no-store' });
+          if (requestId !== promptHistoryRequest) return;
+          if (!response) {
+            promptHistorySetStatus('Log in as an administrator to view stored prompt text.');
+            return;
+          }
+          const data = await response.json().catch(function() { return {}; });
+          if (requestId !== promptHistoryRequest) return;
+          if (!response.ok) {
+            const message = data && data.error && data.error.message;
+            throw new Error(message || ('Prompt history returned ' + response.status));
+          }
+          const prompts = Array.isArray(data.prompts) ? data.prompts : [];
+          if (!loadMore) {
+            document.getElementById('promptHistoryList').replaceChildren();
+            promptHistoryBeforeId = null;
+          }
+          prompts.forEach(promptHistoryAppendEntry);
+          if (prompts.length) promptHistoryBeforeId = prompts[prompts.length - 1].id;
+          promptHistoryHasMore = !!data.has_more;
+          loadMoreButton.hidden = !promptHistoryHasMore;
+          promptHistorySetStatus(prompts.length || loadMore
+            ? ''
+            : 'No user prompts match the current Context Usage filters.');
+        } catch (error) {
+          if (requestId !== promptHistoryRequest) return;
+          promptHistorySetStatus(error && error.message || 'Could not load prompt history.');
+          loadMoreButton.hidden = !promptHistoryBeforeId || !promptHistoryHasMore;
+        } finally {
+          if (requestId === promptHistoryRequest) {
+            promptHistoryLoading = false;
+            loadMoreButton.disabled = false;
+          }
+        }
+      }
+      function openContextPromptHistory() {
+        promptHistoryFilterParams = promptHistoryQueryParams();
+        promptHistoryBeforeId = null;
+        promptHistoryHasMore = false;
+        promptHistoryLoading = false;
+        document.getElementById('promptHistoryList').replaceChildren();
+        document.getElementById('promptHistoryLoadMore').hidden = true;
+        promptHistorySetStatus('');
+        openModal('promptHistoryModal');
+        window.setTimeout(function() { document.getElementById('promptHistoryTitle').focus(); }, 0);
+        loadPromptHistory(false);
+      }
+      function configurePromptHistoryModal() {
+        document.getElementById('contextPromptHistoryBtn').addEventListener('click', openContextPromptHistory);
+        document.getElementById('promptHistoryLoadMore').addEventListener('click', function() {
+          loadPromptHistory(true);
+        });
+        document.getElementById('promptHistoryDone').addEventListener('click', function() {
+          closeModal('promptHistoryModal');
+        });
+        document.getElementById('promptHistoryModal').addEventListener('keydown', function(event) {
+          if (event.key !== 'Tab') return;
+          const focusable = Array.from(this.querySelectorAll('button:not([disabled]):not([hidden]), a[href], input:not([disabled]), [tabindex]:not([tabindex="-1"])'))
+            .filter(function(element) { return element.offsetParent !== null; });
+          if (!focusable.length) return;
+          const first = focusable[0];
+          const last = focusable[focusable.length - 1];
+          if (event.shiftKey && document.activeElement === first) {
+            event.preventDefault(); last.focus();
+          } else if (!event.shiftKey && document.activeElement === last) {
+            event.preventDefault(); first.focus();
+          }
+        });
+      }
     </script>
     <div id="addModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="addCodexTitle" aria-hidden="true" style="display:none;">
       <div class="modal-card">
@@ -12247,6 +12475,7 @@ async fn dashboard() -> impl IntoResponse {
       });
       configureMobileNav();
       configureContextFilters();
+      configurePromptHistoryModal();
       configureChartDisclosure();
       window.addEventListener('resize', scheduleProviderRowArrangement);
       applyProviderDashboardSettings();
@@ -16681,6 +16910,182 @@ async fn usage_history_route(
     }
 }
 
+async fn user_prompt_history_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<user_prompt_history::UserPromptHistoryQuery>,
+) -> Response {
+    // Prompt records contain plaintext user content. Unlike other dashboard
+    // routes, this endpoint fails closed unless an actual admin login can be
+    // configured, even when the general dashboard auth switch is disabled.
+    if !admin_auth::is_enabled(&state.cfg.admin_auth)
+        || !admin_auth::is_configured(&state.cfg.admin_auth)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            [("Content-Type", "application/json")],
+            openai_error_body(
+                "admin authentication must be enabled and configured to retrieve stored prompts",
+                "permission_error",
+                Some("admin_auth_required"),
+            ),
+        )
+            .into_response();
+    }
+    if let Some(response) = require_admin_session_json(&state, &headers) {
+        return response;
+    }
+    let mut api_key_ids = match parse_context_strings(query.api_key_ids.as_deref()) {
+        Ok(values) => values,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                [("Content-Type", "application/json")],
+                openai_error_body(
+                    "Invalid API key filter array",
+                    "invalid_request_error",
+                    Some("invalid_api_key_ids"),
+                ),
+            )
+                .into_response();
+        }
+    };
+    if let Some(api_key_id) = query
+        .api_key_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if api_key_id.len() > 4096 {
+            return (
+                StatusCode::BAD_REQUEST,
+                [("Content-Type", "application/json")],
+                openai_error_body(
+                    "api_key_id is too long",
+                    "invalid_request_error",
+                    Some("invalid_api_key_id"),
+                ),
+            )
+                .into_response();
+        }
+        if !api_key_ids.iter().any(|value| value == api_key_id) {
+            api_key_ids.push(api_key_id.to_string());
+        }
+    }
+    if api_key_ids.len() > 100
+        || api_key_ids
+            .iter()
+            .any(|value| value.trim().is_empty() || value.len() > 4096)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            [("Content-Type", "application/json")],
+            openai_error_body(
+                "Choose at most 100 valid API key IDs",
+                "invalid_request_error",
+                Some("invalid_api_key_ids"),
+            ),
+        )
+            .into_response();
+    }
+    let (providers, account_options, model_options) = match (
+        parse_context_strings(query.providers.as_deref()),
+        parse_context_pairs(query.account_options.as_deref()),
+        parse_context_pairs(query.model_options.as_deref()),
+    ) {
+        (Ok(providers), Ok(account_options), Ok(model_options)) => {
+            (providers, account_options, model_options)
+        }
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                "Invalid prompt history filter array",
+            )
+                .into_response()
+        }
+    };
+    let (start_at, end_at) = match (&query.start_at, &query.end_at) {
+        (None, None) => (None, None),
+        (Some(start), Some(end)) => match (
+            chrono::DateTime::parse_from_rfc3339(start),
+            chrono::DateTime::parse_from_rfc3339(end),
+        ) {
+            (Ok(start), Ok(end))
+                if end > start
+                    && end.signed_duration_since(start) <= chrono::Duration::hours(720) =>
+            {
+                (Some(start.to_rfc3339()), Some(end.to_rfc3339()))
+            }
+            _ => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    "Invalid date range: use RFC3339 dates, with end after start and a maximum of 720 hours",
+                )
+                    .into_response()
+            }
+        },
+        _ => return (StatusCode::BAD_REQUEST, "Both start_at and end_at are required").into_response(),
+    };
+    if query.before_id.is_some_and(|id| id <= 0) {
+        return (
+            StatusCode::BAD_REQUEST,
+            [("Content-Type", "application/json")],
+            openai_error_body(
+                "before_id must be a positive prompt record ID",
+                "invalid_request_error",
+                Some("invalid_before_id"),
+            ),
+        )
+            .into_response();
+    }
+
+    let cfg = state.cfg.clone();
+    let filters = user_prompt_history::UserPromptHistoryFilters {
+        api_key_ids,
+        providers,
+        account_options,
+        model_options,
+        start_at,
+        end_at,
+    };
+    let limit = query.limit;
+    let before_id = query.before_id;
+    match tokio::task::spawn_blocking(move || {
+        user_prompt_history::load(&cfg, &filters, limit, before_id)
+    })
+    .await
+    {
+        Ok(Ok(page)) => {
+            let mut response = axum::Json(serde_json::json!({
+                "prompts": page.prompts,
+                "has_more": page.has_more
+            }))
+            .into_response();
+            response.headers_mut().insert(
+                axum::http::header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("no-store"),
+            );
+            response
+        }
+        Ok(Err(err)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            [("Content-Type", "application/json")],
+            openai_error_body(&err, "server_error", None),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            [("Content-Type", "application/json")],
+            openai_error_body(
+                &format!("user-prompt history worker failed: {err}"),
+                "server_error",
+                None,
+            ),
+        )
+            .into_response(),
+    }
+}
+
 #[derive(Deserialize)]
 struct ContextHistoryQuery {
     #[serde(default = "default_context_hours")]
@@ -17714,6 +18119,39 @@ async fn proxy(
     // treat that as a known zero-token request.
     let has_unmeasurable_content_encoding =
         !body_bytes.is_empty() && request_has_non_identity_content_encoding(&headers);
+
+    // Capture only known user-text fields from the original client JSON. The
+    // routed body may have provider-injected system text or converted tool
+    // results, so prompt history must be extracted before any transformation.
+    if routed_request_carries_model_input(&method) && !has_unmeasurable_content_encoding {
+        if let (Some(api_key_id), Ok(request_value)) = (
+            state.request_api_key_id.clone(),
+            serde_json::from_slice::<serde_json::Value>(&body_bytes),
+        ) {
+            let (user_texts, truncated) = user_prompt_history::extract_user_texts(&request_value);
+            if !user_texts.is_empty() {
+                let request_id = Uuid::new_v4().simple().to_string();
+                let entry = user_prompt_history::UserPromptHistoryEntry {
+                    request_id: request_id.clone(),
+                    recorded_at: now_rfc3339(),
+                    api_key_id,
+                    request_path: raw_path.clone(),
+                    model: model_from_request_value(&request_value),
+                    user_texts,
+                    truncated,
+                };
+                if state
+                    .persistence_tx
+                    .send(PersistenceEvent::UserPrompt(entry))
+                    .is_err()
+                {
+                    error!("persistence worker is unavailable; user-prompt history was dropped");
+                } else {
+                    state.request_user_prompt_id = Some(request_id);
+                }
+            }
+        }
+    }
 
     let routed = match route_request(&raw_path, &uri, &method, &headers, body_bytes) {
         Ok(r) => r,
@@ -26623,6 +27061,8 @@ fn start_persistence_worker(
             let mut pending_api_key_touches = HashMap::new();
             let mut pending_api_key_policy_audits = Vec::new();
             let mut pending_history = Vec::new();
+            let mut pending_user_prompts = Vec::new();
+            let mut pending_user_prompt_contexts = Vec::new();
             let flush_interval = Duration::from_secs(2);
             let mut next_flush = std::time::Instant::now() + flush_interval;
             let mut last_history_maintenance = std::time::Instant::now()
@@ -26637,6 +27077,12 @@ fn start_persistence_worker(
                 match receiver.recv_timeout(wait) {
                     Ok(PersistenceEvent::StatsDirty) => stats_dirty = true,
                     Ok(PersistenceEvent::History(entry)) => pending_history.push(entry),
+                    Ok(PersistenceEvent::UserPrompt(entry)) => {
+                        pending_user_prompts.push(entry);
+                    }
+                    Ok(PersistenceEvent::UserPromptContext(entry)) => {
+                        pending_user_prompt_contexts.push(entry);
+                    }
                     Ok(PersistenceEvent::ApiKeyTouch { id, timestamp }) => {
                         pending_api_key_touches.insert(id, timestamp);
                     }
@@ -26672,6 +27118,8 @@ fn start_persistence_worker(
                             &mut pending_api_key_touches,
                             &mut pending_api_key_policy_audits,
                             &mut pending_history,
+                            &mut pending_user_prompts,
+                            &mut pending_user_prompt_contexts,
                         );
                         let _ = flushed.send(());
                         break;
@@ -26686,13 +27134,19 @@ fn start_persistence_worker(
                             &mut pending_api_key_touches,
                             &mut pending_api_key_policy_audits,
                             &mut pending_history,
+                            &mut pending_user_prompts,
+                            &mut pending_user_prompt_contexts,
                         );
                         break;
                     }
                 }
 
                 let now = std::time::Instant::now();
-                if now >= next_flush || pending_history.len() >= 512 {
+                if now >= next_flush
+                    || pending_history.len() >= 512
+                    || pending_user_prompts.len() >= 64
+                    || pending_user_prompt_contexts.len() >= 128
+                {
                     flush_persistence(
                         &cfg,
                         &persisted_stats,
@@ -26701,6 +27155,8 @@ fn start_persistence_worker(
                         &mut pending_api_key_touches,
                         &mut pending_api_key_policy_audits,
                         &mut pending_history,
+                        &mut pending_user_prompts,
+                        &mut pending_user_prompt_contexts,
                     );
                     next_flush = now + flush_interval;
                 }
@@ -26711,6 +27167,13 @@ fn start_persistence_worker(
                         cfg.history_max_entries,
                     ) {
                         error!("failed to prune usage history: {}", err);
+                    }
+                    if let Err(err) = user_prompt_history::prune(
+                        &cfg,
+                        cfg.history_retention_days,
+                        cfg.history_max_entries,
+                    ) {
+                        error!("failed to prune user-prompt history: {}", err);
                     }
                     last_history_maintenance = std::time::Instant::now();
                 }
@@ -26776,6 +27239,8 @@ fn flush_persistence(
     pending_api_key_touches: &mut HashMap<String, String>,
     pending_api_key_policy_audits: &mut Vec<api_key_policy_store::ApiKeyRequestAuditEvent>,
     pending_history: &mut Vec<usage_store::UsageHistoryEntry>,
+    pending_user_prompts: &mut Vec<user_prompt_history::UserPromptHistoryEntry>,
+    pending_user_prompt_contexts: &mut Vec<user_prompt_history::UserPromptContextEntry>,
 ) {
     if *stats_dirty {
         let snapshot = persisted_stats.lock().unwrap().clone();
@@ -26795,6 +27260,18 @@ fn flush_persistence(
         let entries = std::mem::take(pending_history);
         if let Err(err) = usage_store::append_batch(cfg, &entries) {
             error!("failed to append usage history: {}", err);
+        }
+    }
+    if !pending_user_prompts.is_empty() {
+        let entries = std::mem::take(pending_user_prompts);
+        if let Err(err) = user_prompt_history::append_batch(cfg, &entries) {
+            error!("failed to append user-prompt history: {}", err);
+        }
+    }
+    if !pending_user_prompt_contexts.is_empty() {
+        let entries = std::mem::take(pending_user_prompt_contexts);
+        if let Err(err) = user_prompt_history::append_context_batch(cfg, &entries) {
+            error!("failed to append user-prompt route context: {}", err);
         }
     }
 }
@@ -26966,6 +27443,22 @@ fn settle_api_key_budget_reservation_in_worker(
 }
 
 fn append_usage_history(state: &AppState, entry: usage_store::UsageHistoryEntry) {
+    if let Some(request_id) = state.request_user_prompt_id.as_ref() {
+        if state
+            .persistence_tx
+            .send(PersistenceEvent::UserPromptContext(
+                user_prompt_history::UserPromptContextEntry {
+                    request_id: request_id.clone(),
+                    provider: entry.provider.clone(),
+                    account_key: entry.account_key.clone(),
+                    model: entry.model.clone(),
+                },
+            ))
+            .is_err()
+        {
+            error!("persistence worker is unavailable; user-prompt route context was dropped");
+        }
+    }
     if state
         .persistence_tx
         .send(PersistenceEvent::History(entry))

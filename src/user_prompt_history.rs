@@ -1,0 +1,744 @@
+//! Private storage for user-authored text extracted from authenticated requests.
+//!
+//! This store is intentionally separate from general usage history. It keeps
+//! only recognized user text fields and exposes them through an admin-only,
+//! API-key-ID-filtered endpoint.
+
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+
+const PROMPT_DB_FILE: &str = "gateway-user-prompt-history.sqlite3";
+const PROMPT_DB_DIR: &str = "user-prompt-history";
+const MAX_STORED_TEXT_BYTES: usize = 64 * 1024;
+const DEFAULT_QUERY_LIMIT: usize = 20;
+const MAX_QUERY_LIMIT: usize = 50;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct UserPromptHistoryEntry {
+    pub request_id: String,
+    pub recorded_at: String,
+    pub api_key_id: String,
+    pub request_path: String,
+    pub model: Option<String>,
+    pub user_texts: Vec<String>,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct UserPromptContextEntry {
+    pub request_id: String,
+    pub provider: String,
+    pub account_key: String,
+    pub model: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct StoredUserPromptContext {
+    pub provider: String,
+    pub account_key: String,
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct StoredUserPromptHistoryEntry {
+    pub id: i64,
+    pub request_id: String,
+    pub recorded_at: String,
+    pub api_key_id: String,
+    pub request_path: String,
+    pub model: Option<String>,
+    pub user_texts: Vec<String>,
+    pub truncated: bool,
+    pub contexts: Vec<StoredUserPromptContext>,
+}
+
+#[derive(Default, Deserialize)]
+pub(crate) struct UserPromptHistoryQuery {
+    pub api_key_id: Option<String>,
+    pub api_key_ids: Option<String>,
+    pub providers: Option<String>,
+    pub account_options: Option<String>,
+    pub model_options: Option<String>,
+    pub start_at: Option<String>,
+    pub end_at: Option<String>,
+    pub limit: Option<usize>,
+    pub before_id: Option<i64>,
+}
+
+#[derive(Default)]
+pub(crate) struct UserPromptHistoryFilters {
+    pub api_key_ids: Vec<String>,
+    pub providers: Vec<String>,
+    pub account_options: Vec<crate::usage_store::ContextPair>,
+    pub model_options: Vec<crate::usage_store::ContextPair>,
+    pub start_at: Option<String>,
+    pub end_at: Option<String>,
+}
+
+pub(crate) struct UserPromptHistoryPage {
+    pub prompts: Vec<StoredUserPromptHistoryEntry>,
+    pub has_more: bool,
+}
+
+pub(crate) fn initialize(cfg: &crate::Config) -> Result<(), String> {
+    open_connection(cfg).map(|_| ())
+}
+
+/// Extracts text only from known user-input positions in supported protocols.
+/// It deliberately does not walk arbitrary JSON: system/developer messages,
+/// tool calls/results, schemas, media, and provider metadata stay out.
+pub(crate) fn extract_user_texts(value: &Value) -> (Vec<String>, bool) {
+    let request = value
+        .get("request")
+        .filter(|request| {
+            request.get("contents").is_some()
+                || request.get("messages").is_some()
+                || request.get("input").is_some()
+        })
+        .unwrap_or(value);
+    let mut texts = UserTextCollector::default();
+
+    if let Some(messages) = request.get("messages").and_then(Value::as_array) {
+        extract_messages(messages, &mut texts);
+        return texts.finish();
+    }
+
+    if let Some(input) = request.get("input") {
+        match input {
+            Value::String(text) => texts.push(text),
+            Value::Array(items) => extract_responses_input(items, &mut texts),
+            Value::Object(object) => {
+                if let Some(messages) = object.get("messages").and_then(Value::as_array) {
+                    extract_messages(messages, &mut texts);
+                } else if let Some(contents) = object.get("contents").and_then(Value::as_array) {
+                    extract_google_contents(contents, &mut texts);
+                }
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        }
+        return texts.finish();
+    }
+
+    if let Some(contents) = request.get("contents").and_then(Value::as_array) {
+        extract_google_contents(contents, &mut texts);
+        return texts.finish();
+    }
+
+    // Some generation APIs define a top-level `prompt` as caller input. Do not
+    // recurse into nested prompt keys or stringify non-text token arrays.
+    if let Some(prompt) = request.get("prompt") {
+        match prompt {
+            Value::String(text) => texts.push(text),
+            // Some text-generation APIs accept arrays of strings or token IDs.
+            // Preserve only actual strings; do not stringify IDs.
+            Value::Array(items) => {
+                for item in items {
+                    if let Some(text) = item.as_str() {
+                        texts.push(text);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    texts.finish()
+}
+
+#[derive(Default)]
+struct UserTextCollector {
+    texts: Vec<String>,
+    stored_bytes: usize,
+    truncated: bool,
+}
+
+impl UserTextCollector {
+    /// Keep a bounded copy while parsing so large request strings are not
+    /// duplicated in full just to be truncated before persistence.
+    fn push(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if self.truncated {
+            return;
+        }
+        let remaining = MAX_STORED_TEXT_BYTES.saturating_sub(self.stored_bytes);
+        let mut end = remaining.min(text.len());
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end > 0 {
+            self.texts.push(text[..end].to_string());
+            self.stored_bytes += end;
+        }
+        if end < text.len() {
+            self.truncated = true;
+        }
+    }
+
+    fn finish(self) -> (Vec<String>, bool) {
+        (self.texts, self.truncated)
+    }
+}
+
+pub(crate) fn append_batch(
+    cfg: &crate::Config,
+    entries: &[UserPromptHistoryEntry],
+) -> Result<(), String> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let mut connection = open_connection(cfg)?;
+    let transaction = connection
+        .transaction()
+        .map_err(|err| format!("failed to start user-prompt transaction: {err}"))?;
+    {
+        let mut statement = transaction
+            .prepare_cached(
+                "INSERT OR IGNORE INTO user_prompt_history (
+                    request_id, recorded_at, api_key_id, request_path, model,
+                    user_texts, truncated
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )
+            .map_err(|err| err.to_string())?;
+        for entry in entries {
+            let user_texts = serde_json::to_string(&entry.user_texts)
+                .map_err(|err| format!("failed to encode user prompt text: {err}"))?;
+            statement
+                .execute(params![
+                    entry.request_id,
+                    entry.recorded_at,
+                    entry.api_key_id,
+                    entry.request_path,
+                    entry.model,
+                    user_texts,
+                    entry.truncated,
+                ])
+                .map_err(|err| format!("failed to append user-prompt history: {err}"))?;
+        }
+    }
+    transaction
+        .commit()
+        .map_err(|err| format!("failed to commit user-prompt history: {err}"))?;
+    ensure_private_sqlite_files(cfg)
+}
+
+pub(crate) fn load(
+    cfg: &crate::Config,
+    filters: &UserPromptHistoryFilters,
+    limit: Option<usize>,
+    before_id: Option<i64>,
+) -> Result<UserPromptHistoryPage, String> {
+    let limit = limit
+        .unwrap_or(DEFAULT_QUERY_LIMIT)
+        .clamp(1, MAX_QUERY_LIMIT);
+    if before_id.is_some_and(|id| id <= 0) {
+        return Err("before_id must be a positive prompt record ID".to_string());
+    }
+    let connection = open_connection(cfg)?;
+    let mut clauses = vec!["p.id < ?".to_string()];
+    let mut values = vec![rusqlite::types::Value::Integer(
+        before_id.unwrap_or(i64::MAX),
+    )];
+    if !filters.api_key_ids.is_empty() {
+        clauses.push(format!(
+            "p.api_key_id IN ({})",
+            vec!["?"; filters.api_key_ids.len()].join(",")
+        ));
+        values.extend(
+            filters
+                .api_key_ids
+                .iter()
+                .cloned()
+                .map(rusqlite::types::Value::Text),
+        );
+    }
+    let mut context_clauses = Vec::new();
+    let mut context_values = Vec::new();
+    if !filters.providers.is_empty() {
+        context_clauses.push(format!(
+            "c.provider IN ({})",
+            vec!["?"; filters.providers.len()].join(",")
+        ));
+        context_values.extend(
+            filters
+                .providers
+                .iter()
+                .cloned()
+                .map(rusqlite::types::Value::Text),
+        );
+    }
+    append_context_pair_filter(
+        &mut context_clauses,
+        &mut context_values,
+        "account_key",
+        &filters.account_options,
+    );
+    append_context_pair_filter(
+        &mut context_clauses,
+        &mut context_values,
+        "model",
+        &filters.model_options,
+    );
+    if !context_clauses.is_empty() {
+        clauses.push(format!(
+            "EXISTS (SELECT 1 FROM user_prompt_contexts c
+             WHERE c.request_id = p.request_id AND {})",
+            context_clauses.join(" AND ")
+        ));
+        values.extend(context_values);
+    }
+    if let Some(start_at) = filters.start_at.as_deref() {
+        clauses.push("julianday(p.recorded_at) >= julianday(?)".to_string());
+        values.push(rusqlite::types::Value::Text(start_at.to_string()));
+    }
+    if let Some(end_at) = filters.end_at.as_deref() {
+        clauses.push("julianday(p.recorded_at) <= julianday(?)".to_string());
+        values.push(rusqlite::types::Value::Text(end_at.to_string()));
+    }
+    let limit_index = values.len() + 1;
+    values.push(rusqlite::types::Value::Integer(limit as i64 + 1));
+    let sql = format!(
+        "SELECT p.id, p.request_id, p.recorded_at, p.api_key_id, p.request_path, p.model,
+                p.user_texts, p.truncated
+         FROM user_prompt_history p
+         WHERE {}
+         ORDER BY p.id DESC
+         LIMIT ?{}",
+        clauses.join(" AND "),
+        limit_index
+    );
+    let mut statement = connection.prepare(&sql).map_err(|err| err.to_string())?;
+    let before_id = before_id.unwrap_or(i64::MAX);
+    values[0] = rusqlite::types::Value::Integer(before_id);
+    let rows = statement
+        .query_map(rusqlite::params_from_iter(values.iter()), |row| {
+            let encoded_texts: String = row.get(6)?;
+            let user_texts = serde_json::from_str(&encoded_texts).map_err(|err| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    6,
+                    rusqlite::types::Type::Text,
+                    Box::new(err),
+                )
+            })?;
+            Ok(StoredUserPromptHistoryEntry {
+                id: row.get(0)?,
+                request_id: row.get(1)?,
+                recorded_at: row.get(2)?,
+                api_key_id: row.get(3)?,
+                request_path: row.get(4)?,
+                model: row.get(5)?,
+                user_texts,
+                truncated: row.get(7)?,
+                contexts: Vec::new(),
+            })
+        })
+        .map_err(|err| err.to_string())?;
+    let mut prompts = rows
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| format!("failed to read user-prompt history: {err}"))?;
+    let has_more = prompts.len() > limit;
+    prompts.truncate(limit);
+    let mut context_statement = connection
+        .prepare(
+            "SELECT provider, account_key, model FROM user_prompt_contexts
+             WHERE request_id = ?1 ORDER BY provider, account_key, model",
+        )
+        .map_err(|err| err.to_string())?;
+    for prompt in &mut prompts {
+        prompt.contexts = context_statement
+            .query_map([&prompt.request_id], |row| {
+                Ok(StoredUserPromptContext {
+                    provider: row.get(0)?,
+                    account_key: row.get(1)?,
+                    model: row.get(2)?,
+                })
+            })
+            .map_err(|err| err.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| format!("failed to read user-prompt route context: {err}"))?;
+    }
+    Ok(UserPromptHistoryPage { prompts, has_more })
+}
+
+fn append_context_pair_filter(
+    clauses: &mut Vec<String>,
+    values: &mut Vec<rusqlite::types::Value>,
+    column: &str,
+    selected: &[crate::usage_store::ContextPair],
+) {
+    if selected.is_empty() {
+        return;
+    }
+    clauses.push(format!(
+        "({})",
+        vec![format!("(c.provider = ? AND c.{column} = ?)"); selected.len()].join(" OR ")
+    ));
+    for pair in selected {
+        values.push(rusqlite::types::Value::Text(pair.provider.clone()));
+        values.push(rusqlite::types::Value::Text(pair.value.clone()));
+    }
+}
+
+pub(crate) fn append_context_batch(
+    cfg: &crate::Config,
+    entries: &[UserPromptContextEntry],
+) -> Result<(), String> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let mut connection = open_connection(cfg)?;
+    let transaction = connection
+        .transaction()
+        .map_err(|err| format!("failed to start user-prompt context transaction: {err}"))?;
+    {
+        let mut statement = transaction
+            .prepare_cached(
+                "INSERT OR IGNORE INTO user_prompt_contexts (
+                    request_id, provider, account_key, model
+                ) VALUES (?1, ?2, ?3, ?4)",
+            )
+            .map_err(|err| err.to_string())?;
+        for entry in entries {
+            statement
+                .execute(params![
+                    entry.request_id,
+                    entry.provider,
+                    entry.account_key,
+                    entry.model.as_deref().unwrap_or_default(),
+                ])
+                .map_err(|err| format!("failed to append user-prompt route context: {err}"))?;
+        }
+    }
+    transaction
+        .commit()
+        .map_err(|err| format!("failed to commit user-prompt context transaction: {err}"))?;
+    ensure_private_sqlite_files(cfg)
+}
+
+pub(crate) fn prune(
+    cfg: &crate::Config,
+    retention_days: u64,
+    max_entries: usize,
+) -> Result<(), String> {
+    if retention_days == 0 && max_entries == 0 {
+        return Ok(());
+    }
+    let mut connection = open_connection(cfg)?;
+    let transaction = connection
+        .transaction()
+        .map_err(|err| format!("failed to start user-prompt prune: {err}"))?;
+    if retention_days > 0 {
+        let cutoff = (chrono::Utc::now() - chrono::Duration::days(retention_days as i64))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        transaction
+            .execute(
+                "DELETE FROM user_prompt_history WHERE recorded_at < ?1",
+                params![cutoff],
+            )
+            .map_err(|err| err.to_string())?;
+    }
+    if max_entries > 0 {
+        transaction
+            .execute(
+                "DELETE FROM user_prompt_history
+                 WHERE id IN (
+                    SELECT id FROM user_prompt_history ORDER BY id DESC LIMIT -1 OFFSET ?1
+                 )",
+                params![max_entries as i64],
+            )
+            .map_err(|err| err.to_string())?;
+    }
+    transaction
+        .execute(
+            "DELETE FROM user_prompt_contexts
+             WHERE request_id NOT IN (SELECT request_id FROM user_prompt_history)",
+            [],
+        )
+        .map_err(|err| err.to_string())?;
+    transaction
+        .commit()
+        .map_err(|err| format!("failed to commit user-prompt prune: {err}"))?;
+    ensure_private_sqlite_files(cfg)
+}
+
+fn extract_messages(messages: &[Value], output: &mut UserTextCollector) {
+    for message in messages {
+        let role = message.get("role").and_then(Value::as_str);
+        // A few supported adapters default an omitted message role to user.
+        if role.is_none_or(|role| role.trim().eq_ignore_ascii_case("user")) {
+            extract_text_content(message.get("content"), false, output);
+        }
+    }
+}
+
+fn extract_responses_input(items: &[Value], output: &mut UserTextCollector) {
+    for item in items {
+        if let Some(text) = item.as_str() {
+            output.push(text);
+            continue;
+        }
+        let Some(object) = item.as_object() else {
+            continue;
+        };
+        let item_type = object
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if item_type == "input_text" {
+            if let Some(text) = object.get("text").and_then(Value::as_str) {
+                output.push(text);
+            }
+            continue;
+        }
+        // In the recognized Responses input shape, adapters default a
+        // message without a role to user. Explicit non-user roles stay out.
+        let role = object.get("role").and_then(Value::as_str);
+        let is_user = role.is_none_or(|role| role.trim().eq_ignore_ascii_case("user"));
+        if is_user && (item_type.is_empty() || item_type == "message") {
+            extract_text_content(object.get("content"), false, output);
+        }
+    }
+}
+
+fn extract_google_contents(contents: &[Value], output: &mut UserTextCollector) {
+    for content in contents {
+        let Some(object) = content.as_object() else {
+            continue;
+        };
+        let role = object.get("role").and_then(Value::as_str);
+        // The native Google protocol treats an omitted role as user input.
+        if role.is_some_and(|role| !role.trim().eq_ignore_ascii_case("user")) {
+            continue;
+        }
+        let parts = object.get("parts").or_else(|| object.get("content"));
+        extract_text_content(parts, true, output);
+    }
+}
+
+fn extract_text_content(
+    content: Option<&Value>,
+    allow_untyped_text: bool,
+    output: &mut UserTextCollector,
+) {
+    let Some(content) = content else {
+        return;
+    };
+    match content {
+        Value::String(text) => output.push(text),
+        Value::Array(parts) => {
+            for part in parts {
+                if let Some(text) = part.as_str() {
+                    output.push(text);
+                    continue;
+                }
+                let Some(object) = part.as_object() else {
+                    continue;
+                };
+                if [
+                    "tool_result",
+                    "tool_use",
+                    "function_call",
+                    "function_response",
+                    "functionCall",
+                    "functionResponse",
+                ]
+                .iter()
+                .any(|key| object.contains_key(*key))
+                {
+                    continue;
+                }
+                let item_type = object
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase();
+                if matches!(
+                    item_type.as_str(),
+                    "tool_result"
+                        | "tool_use"
+                        | "function_call"
+                        | "function_call_output"
+                        | "function_response"
+                        | "reasoning"
+                        | "compaction"
+                ) {
+                    continue;
+                }
+                let is_text_type = matches!(item_type.as_str(), "text" | "input_text");
+                if is_text_type || (item_type.is_empty() && allow_untyped_text) {
+                    if let Some(text) = object.get("text").and_then(Value::as_str) {
+                        output.push(text);
+                    }
+                }
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::Object(_) => {}
+    }
+}
+
+fn open_connection(cfg: &crate::Config) -> Result<Connection, String> {
+    let path = prompt_db_path(cfg);
+    if let Some(parent) = path.parent() {
+        ensure_private_prompt_directory(parent)?;
+    }
+    ensure_private_database_file(&path)?;
+    let connection = Connection::open(&path)
+        .map_err(|err| format!("failed to open private user-prompt database: {err}"))?;
+    connection
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .map_err(|err| err.to_string())?;
+    let journal_mode: String = connection
+        .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+        .map_err(|err| format!("failed to configure private prompt history WAL: {err}"))?;
+    if !journal_mode.eq_ignore_ascii_case("wal") {
+        return Err(format!(
+            "private prompt history requires SQLite WAL mode (got {journal_mode})"
+        ));
+    }
+    connection
+        .execute_batch(
+            "PRAGMA synchronous = NORMAL;
+             CREATE TABLE IF NOT EXISTS user_prompt_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                request_id TEXT NOT NULL UNIQUE,
+                recorded_at TEXT NOT NULL,
+                api_key_id TEXT NOT NULL,
+                request_path TEXT NOT NULL,
+                model TEXT,
+                user_texts TEXT NOT NULL,
+                truncated INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_user_prompt_history_key_id
+                ON user_prompt_history(api_key_id, id DESC);
+             CREATE INDEX IF NOT EXISTS idx_user_prompt_history_recorded_at
+                ON user_prompt_history(recorded_at);
+             CREATE TABLE IF NOT EXISTS user_prompt_contexts (
+                request_id TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                account_key TEXT NOT NULL,
+                model TEXT NOT NULL DEFAULT '',
+                UNIQUE(request_id, provider, account_key, model)
+             );
+             CREATE INDEX IF NOT EXISTS idx_user_prompt_contexts_provider_account_model
+                ON user_prompt_contexts(provider, account_key, model, request_id);",
+        )
+        .map_err(|err| err.to_string())?;
+    ensure_private_sqlite_files(cfg)?;
+    Ok(connection)
+}
+
+fn prompt_db_path(cfg: &crate::Config) -> PathBuf {
+    cfg.auth_dir
+        .as_deref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(PROMPT_DB_DIR)
+        .join(PROMPT_DB_FILE)
+}
+
+fn ensure_private_prompt_directory(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.file_type().is_dir() => {
+            return Err(format!(
+                "user-prompt history path is not a directory: {}",
+                path.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!(
+                "failed to inspect user-prompt history directory: {err}"
+            ));
+        }
+    }
+    std::fs::create_dir_all(path)
+        .map_err(|err| format!("failed to create user-prompt history directory: {err}"))?;
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|err| format!("failed to inspect user-prompt history directory: {err}"))?;
+    if !metadata.file_type().is_dir() {
+        return Err(format!(
+            "user-prompt history path is not a directory: {}",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .map_err(|err| format!("failed to protect user-prompt history directory: {err}"))?;
+    }
+    Ok(())
+}
+
+fn ensure_private_database_file(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.file_type().is_file() => {
+            return Err(format!(
+                "user-prompt database path is not a regular file: {}",
+                path.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!(
+                "failed to inspect user-prompt database path: {err}"
+            ));
+        }
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(path)
+        .map_err(|err| format!("failed to create private user-prompt database file: {err}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|err| format!("failed to protect user-prompt database file: {err}"))?;
+    }
+    Ok(())
+}
+
+fn ensure_private_sqlite_files(cfg: &crate::Config) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let database = prompt_db_path(cfg);
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let mut path = database.as_os_str().to_os_string();
+            path.push(suffix);
+            let path = PathBuf::from(path);
+            let metadata = match std::fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(format!(
+                        "failed to inspect user-prompt database file permissions: {err}"
+                    ));
+                }
+            };
+            if !metadata.file_type().is_file() {
+                return Err(format!(
+                    "user-prompt database sidecar is not a regular file: {}",
+                    path.display()
+                ));
+            }
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                .map_err(|err| format!("failed to protect user-prompt database sidecar: {err}"))?;
+        }
+    }
+    Ok(())
+}
