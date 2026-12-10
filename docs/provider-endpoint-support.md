@@ -52,7 +52,7 @@ Custom aliases also work on `/v1/chat/completions`: the gateway converts them to
 
 ### Anthropic Messages details
 
-Provider-specific Anthropic Messages responses are implemented for Claude, MiniMax, Copilot, GLM, and Compatible accounts. Other provider prefixes on `/claude/v1/messages` take the legacy Codex bridge instead; the request is converted toward Responses, but the result remains Responses-shaped and is not an Anthropic Messages response.
+Provider-specific Anthropic Messages responses are implemented for Claude, MiniMax, Copilot, GLM, and Compatible accounts. Codex-prefixed and unprefixed models on `/claude/v1/messages` use a bidirectional bridge: Anthropic messages, tools, and tool results are converted to Codex Responses input, and Codex text and completed tool calls are returned as Anthropic JSON or SSE. An incomplete Codex tool call is not finalized for Claude Code to execute.
 
 Custom aliases are also accepted on `/claude/v1/messages` by converting the request to Responses before entering Custom routing. This is only a request conversion: a successful Custom response is not converted back to Anthropic Messages format.
 

@@ -25,10 +25,12 @@ pub enum TargetModel {
     UnifiedV1Models,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum ResponseMode {
     Passthrough,
     SseToJson,
+    ClaudeMessagesSse,
+    SseToClaudeMessagesJson,
 }
 
 #[derive(Debug, Clone, Copy)]

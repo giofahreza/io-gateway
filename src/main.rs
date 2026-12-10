@@ -18846,6 +18846,9 @@ async fn proxy_routed(
                 last_error = Some((status, message));
                 continue;
             }
+            if matches!(source_api, SourceApi::Claude) {
+                return codex_error_response(source_api, status, message);
+            }
             return if matches!(source_api, SourceApi::V1) {
                 let mut headers = out_headers;
                 headers.insert(
@@ -18868,7 +18871,12 @@ async fn proxy_routed(
             .get(axum::http::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.contains("text/event-stream"));
-        if is_sse && matches!(routed.response_mode, ResponseMode::SseToJson) {
+        if is_sse
+            && matches!(
+                routed.response_mode,
+                ResponseMode::SseToJson | ResponseMode::SseToClaudeMessagesJson
+            )
+        {
             let body_bytes = match resp.bytes().await {
                 Ok(body) => body,
                 Err(err) => {
@@ -18904,10 +18912,25 @@ async fn proxy_routed(
             } else {
                 record_request_completed_with_unknown_usage(&state, &codex_context);
             }
+            let response_json = sse_to_response_json(&body_bytes);
+            let response_body =
+                if matches!(routed.response_mode, ResponseMode::SseToClaudeMessagesJson) {
+                    let response_value =
+                        serde_json::from_slice::<serde_json::Value>(&response_json)
+                            .unwrap_or(serde_json::Value::Null);
+                    let fallback_model = model.as_deref().unwrap_or_default();
+                    let message = source::claude::response::response_json_to_message(
+                        &response_value,
+                        fallback_model,
+                    );
+                    Bytes::from(serde_json::to_vec(&message).unwrap_or_default())
+                } else {
+                    response_json
+                };
             return (
                 status,
                 [("Content-Type", "application/json")],
-                sse_to_response_json(&body_bytes),
+                response_body,
             )
                 .into_response();
         }
@@ -18933,6 +18956,8 @@ async fn proxy_routed(
                         out_headers,
                         prefix,
                         upstream,
+                        routed.response_mode,
+                        model.clone().unwrap_or_default(),
                     );
                 }
                 Err(message) => {
@@ -18999,6 +19024,10 @@ async fn proxy_routed(
                 );
             }
         };
+        if matches!(source_api, SourceApi::Claude) {
+            let message = upstream_failure_message(status, None, &body_bytes);
+            return codex_error_response(source_api, status, message);
+        }
         return if matches!(source_api, SourceApi::V1) {
             let mut headers = out_headers;
             headers.insert(
@@ -19014,6 +19043,42 @@ async fn proxy_routed(
         } else {
             (status, out_headers, body_bytes).into_response()
         };
+    }
+
+    if matches!(
+        routed.response_mode,
+        ResponseMode::SseToClaudeMessagesJson | ResponseMode::ClaudeMessagesSse
+    ) {
+        let body_bytes = match resp.bytes().await {
+            Ok(body) => body,
+            Err(err) => {
+                error!("upstream body read failed: {}", err);
+                record_codex_error(&state, &codex_context, "failed to read upstream body");
+                return codex_error_response(source_api, StatusCode::BAD_GATEWAY, "upstream error");
+            }
+        };
+        let response_json = match serde_json::from_slice::<serde_json::Value>(&body_bytes) {
+            Ok(response) => response,
+            Err(_) => {
+                let message = "upstream returned an invalid Responses object";
+                record_codex_error(&state, &codex_context, message);
+                return codex_error_response(source_api, StatusCode::BAD_GATEWAY, message);
+            }
+        };
+        let fallback_model = model.as_deref().unwrap_or_default();
+        let response_body = if matches!(routed.response_mode, ResponseMode::ClaudeMessagesSse) {
+            source::claude::response::response_json_to_sse(&response_json, fallback_model)
+        } else {
+            let message =
+                source::claude::response::response_json_to_message(&response_json, fallback_model);
+            Bytes::from(serde_json::to_vec(&message).unwrap_or_default())
+        };
+        let content_type = if matches!(routed.response_mode, ResponseMode::ClaudeMessagesSse) {
+            "text/event-stream"
+        } else {
+            "application/json"
+        };
+        return (status, [("Content-Type", content_type)], response_body).into_response();
     }
 
     if matches!(routed.response_mode, ResponseMode::SseToJson) {
@@ -19639,6 +19704,8 @@ fn codex_live_stream_response(
     mut out_headers: HeaderMap,
     prefix: Bytes,
     upstream: ReqwestByteStream,
+    response_mode: ResponseMode,
+    fallback_model: String,
 ) -> Response {
     let content_type = out_headers
         .get(axum::http::header::CONTENT_TYPE)
@@ -19667,6 +19734,26 @@ fn codex_live_stream_response(
     } else {
         tracked.right_stream()
     };
+    let stream: Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static>> =
+        if matches!(response_mode, ResponseMode::ClaudeMessagesSse) {
+            Box::pin(source::claude::response::codex_sse_stream(
+                stream,
+                fallback_model,
+            ))
+        } else {
+            Box::pin(stream)
+        };
+    if matches!(response_mode, ResponseMode::ClaudeMessagesSse) {
+        out_headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            HeaderValue::from_static("text/event-stream"),
+        );
+        out_headers.insert(
+            axum::http::header::CACHE_CONTROL,
+            HeaderValue::from_static("no-cache"),
+        );
+        out_headers.insert("x-accel-buffering", HeaderValue::from_static("no"));
+    }
     if matches!(source_api, SourceApi::V1)
         && !out_headers.contains_key(axum::http::header::CONTENT_TYPE)
     {

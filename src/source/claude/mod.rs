@@ -29,7 +29,7 @@ pub fn route_to_target(
     if is_messages_path(&upstream_path) && *method == Method::POST {
         if crate::source::v1::provider::target_from_request_body(&body) == Some(TargetModel::Custom)
         {
-            let mut routed = codex::convert("responses".to_string(), uri, method, headers, body);
+            let mut routed = codex::convert_messages(uri, headers, body)?;
             routed.target = TargetModel::Custom;
             return Ok(routed);
         }
@@ -77,14 +77,9 @@ pub fn route_to_target(
             });
         }
 
-        // Legacy bridge: Claude-style messages endpoint to Codex responses target.
-        return Ok(codex::convert(
-            "responses".to_string(),
-            uri,
-            method,
-            headers,
-            body,
-        ));
+        // Bridge Claude Messages payloads to Codex Responses and translate the
+        // resulting response back to the protocol the caller used.
+        return codex::convert_messages(uri, headers, body);
     }
 
     if upstream_path == "responses" && *method == Method::POST {
@@ -138,7 +133,13 @@ pub fn route_to_target(
         }
     }
 
-    Ok(codex::convert(upstream_path, uri, method, headers, body))
+    Ok(codex::convert_passthrough(
+        upstream_path,
+        uri,
+        method,
+        headers,
+        body,
+    ))
 }
 
 fn is_messages_path(path: &str) -> bool {
@@ -220,7 +221,7 @@ mod tests {
         assert_eq!(routed.target, TargetModel::Custom);
         assert_eq!(routed.upstream_path, "responses");
         let body: serde_json::Value = serde_json::from_slice(&routed.upstream_body).unwrap();
-        assert_eq!(body["model"], "ctm:workhorse");
+        assert_eq!(body["model"], "workhorse");
         assert_eq!(body["input"][0]["content"][0]["text"], "hello");
         assert!(body.get("messages").is_none());
     }
@@ -233,7 +234,9 @@ mod tests {
             &uri,
             &Method::POST,
             &HeaderMap::new(),
-            Bytes::from_static(br#"{"model":"gpt-5.1","messages":[]}"#),
+            Bytes::from_static(
+                br#"{"model":"gpt-5.1","messages":[{"role":"user","content":"hello"}]}"#,
+            ),
         )
         .unwrap();
 
