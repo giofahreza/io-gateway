@@ -18866,11 +18866,11 @@ async fn proxy_routed(
             };
         }
 
-        let is_sse = resp
+        let content_type = resp
             .headers()
             .get(axum::http::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.contains("text/event-stream"));
+            .and_then(|value| value.to_str().ok());
+        let is_sse = source::claude::response::upstream_is_sse(routed.response_mode, content_type);
         if is_sse
             && matches!(
                 routed.response_mode,

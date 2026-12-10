@@ -17,6 +17,17 @@ pub fn resolve_messages_mode(headers: &HeaderMap, body: &Bytes) -> ResponseMode 
     }
 }
 
+/// The Claude Messages bridge always asks Codex Responses to stream. Some
+/// Codex upstreams label that SSE body as `text/plain`, so the response mode
+/// is also authoritative when deciding how to consume it.
+pub fn upstream_is_sse(response_mode: ResponseMode, content_type: Option<&str>) -> bool {
+    content_type.is_some_and(|value| value.contains("text/event-stream"))
+        || matches!(
+            response_mode,
+            ResponseMode::ClaudeMessagesSse | ResponseMode::SseToClaudeMessagesJson
+        )
+}
+
 /// Convert a completed Responses API object to the JSON shape returned by
 /// Anthropic's Messages endpoint.
 pub fn response_json_to_message(response: &Value, fallback_model: &str) -> Value {
@@ -651,10 +662,35 @@ fn find_sse_boundary(buffer: &[u8]) -> Option<(usize, usize)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{codex_sse_stream, response_json_to_message};
+    use super::{codex_sse_stream, response_json_to_message, upstream_is_sse};
+    use crate::source::ResponseMode;
     use bytes::Bytes;
     use futures_util::StreamExt;
     use serde_json::{json, Value};
+
+    #[test]
+    fn claude_messages_modes_accept_sse_with_text_plain_content_type() {
+        assert!(upstream_is_sse(
+            ResponseMode::ClaudeMessagesSse,
+            Some("text/plain; charset=utf-8")
+        ));
+        assert!(upstream_is_sse(
+            ResponseMode::SseToClaudeMessagesJson,
+            Some("text/plain; charset=utf-8")
+        ));
+    }
+
+    #[test]
+    fn other_modes_still_rely_on_the_sse_content_type() {
+        assert!(upstream_is_sse(
+            ResponseMode::SseToJson,
+            Some("text/event-stream; charset=utf-8")
+        ));
+        assert!(!upstream_is_sse(
+            ResponseMode::Passthrough,
+            Some("application/json")
+        ));
+    }
 
     #[test]
     fn converts_responses_json_text_and_tools_to_anthropic_message() {
