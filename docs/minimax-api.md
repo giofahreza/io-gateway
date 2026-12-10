@@ -1,7 +1,7 @@
 # MiniMax API Endpoints (`api.minimax.io`)
 
 Reference of every endpoint reachable on `https://api.minimax.io` with a valid
-`MINIMAX_API_KEY`, as probed on 2026-08-04. Each section includes a complete
+API key, as probed on 2026-08-04. Each section includes a complete
 `curl` example that was verified to return a 2xx.
 
 ## Auth
@@ -10,8 +10,8 @@ Two namespaces exist on the same host, each with a different auth header:
 
 | Namespace | Auth header |
 |---|---|
-| `/anthropic/*` | `X-Api-Key: $MINIMAX_API_KEY` (the Anthropic SDK style; `Authorization: Bearer` is **rejected** here) |
-| `/v1/*` | `Authorization: Bearer $MINIMAX_API_KEY` (OpenAI-style) |
+| `/anthropic/*` | `X-Api-Key: $API_KEY` (the Anthropic SDK style; `Authorization: Bearer` is **rejected** here) |
+| `/v1/*` | `Authorization: Bearer $API_KEY` (OpenAI-style) |
 
 The Anthropic-compat surface additionally requires `anthropic-version: 2023-06-01`.
 
@@ -33,7 +33,7 @@ Same set returned by both `/anthropic/v1/models` and `/v1/models`:
 
 ```bash
 curl -s "https://api.minimax.io/anthropic/v1/models" \
-  -H "X-Api-Key: $MINIMAX_API_KEY" \
+  -H "X-Api-Key: $API_KEY" \
   -H "anthropic-version: 2023-06-01"
 ```
 
@@ -42,7 +42,7 @@ curl -s "https://api.minimax.io/anthropic/v1/models" \
 ```bash
 curl -s "https://api.minimax.io/anthropic/v1/messages" \
   -X POST \
-  -H "X-Api-Key: $MINIMAX_API_KEY" \
+  -H "X-Api-Key: $API_KEY" \
   -H "anthropic-version: 2023-06-01" \
   -H "Content-Type: application/json" \
   -d '{
@@ -59,7 +59,7 @@ curl -s "https://api.minimax.io/anthropic/v1/messages" \
 ```bash
 curl -s "https://api.minimax.io/anthropic/v1/messages/count_tokens" \
   -X POST \
-  -H "X-Api-Key: $MINIMAX_API_KEY" \
+  -H "X-Api-Key: $API_KEY" \
   -H "anthropic-version: 2023-06-01" \
   -H "Content-Type: application/json" \
   -d '{
@@ -86,7 +86,7 @@ curl -s "https://api.minimax.io/anthropic/v1/messages/count_tokens" \
 
 ```bash
 curl -s "https://api.minimax.io/v1/models" \
-  -H "Authorization: Bearer $MINIMAX_API_KEY"
+  -H "Authorization: Bearer $API_KEY"
 ```
 
 ### `POST /v1/text/chatcompletion_v2` (native, recommended)
@@ -97,7 +97,7 @@ Native MiniMax chat endpoint. Response includes `reasoning_content`,
 ```bash
 curl -s "https://api.minimax.io/v1/text/chatcompletion_v2" \
   -X POST \
-  -H "Authorization: Bearer $MINIMAX_API_KEY" \
+  -H "Authorization: Bearer $API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "model": "MiniMax-M3",
@@ -112,7 +112,7 @@ curl -s "https://api.minimax.io/v1/text/chatcompletion_v2" \
 ```bash
 curl -s "https://api.minimax.io/v1/text/chatcompletion" \
   -X POST \
-  -H "Authorization: Bearer $MINIMAX_API_KEY" \
+  -H "Authorization: Bearer $API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "model": "MiniMax-M3",
@@ -127,7 +127,7 @@ curl -s "https://api.minimax.io/v1/text/chatcompletion" \
 ```bash
 curl -s "https://api.minimax.io/v1/text/completion" \
   -X POST \
-  -H "Authorization: Bearer $MINIMAX_API_KEY" \
+  -H "Authorization: Bearer $API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "model": "MiniMax-M3",
@@ -142,7 +142,7 @@ curl -s "https://api.minimax.io/v1/text/completion" \
 ```bash
 curl -s "https://api.minimax.io/v1/chat/completions" \
   -X POST \
-  -H "Authorization: Bearer $MINIMAX_API_KEY" \
+  -H "Authorization: Bearer $API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "model": "MiniMax-M3",
@@ -159,7 +159,7 @@ Returns a `vectors` field (different shape from OpenAI's `data[]`).
 ```bash
 curl -s "https://api.minimax.io/v1/embeddings" \
   -X POST \
-  -H "Authorization: Bearer $MINIMAX_API_KEY" \
+  -H "Authorization: Bearer $API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "model": "embo-01",
@@ -171,7 +171,7 @@ curl -s "https://api.minimax.io/v1/embeddings" \
 
 ```bash
 curl -s "https://api.minimax.io/v1/files/list" \
-  -H "Authorization: Bearer $MINIMAX_API_KEY"
+  -H "Authorization: Bearer $API_KEY"
 ```
 
 ### `POST /v1/files/upload`
@@ -181,7 +181,7 @@ Multipart upload. Requires a real file payload.
 ```bash
 curl -s "https://api.minimax.io/v1/files/upload" \
   -X POST \
-  -H "Authorization: Bearer $MINIMAX_API_KEY" \
+  -H "Authorization: Bearer $API_KEY" \
   -F "file=@/path/to/file"
 ```
 
@@ -190,7 +190,7 @@ curl -s "https://api.minimax.io/v1/files/upload" \
 ```bash
 curl -s "https://api.minimax.io/v1/files/delete" \
   -X POST \
-  -H "Authorization: Bearer $MINIMAX_API_KEY" \
+  -H "Authorization: Bearer $API_KEY" \
   -H "Content-Type: application/json" \
   -d '{ "file_id": "<FILE_ID>" }'
 ```
@@ -199,7 +199,7 @@ curl -s "https://api.minimax.io/v1/files/delete" \
 
 ```bash
 curl -s "https://api.minimax.io/v1/batches" \
-  -H "Authorization: Bearer $MINIMAX_API_KEY"
+  -H "Authorization: Bearer $API_KEY"
 ```
 
 ### `POST /v1/batches`
@@ -207,7 +207,7 @@ curl -s "https://api.minimax.io/v1/batches" \
 ```bash
 curl -s "https://api.minimax.io/v1/batches" \
   -X POST \
-  -H "Authorization: Bearer $MINIMAX_API_KEY" \
+  -H "Authorization: Bearer $API_KEY" \
   -H "Content-Type: application/json" \
   -d '{}'
 ```

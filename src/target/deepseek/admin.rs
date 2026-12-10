@@ -188,7 +188,7 @@ fn helper_html() -> String {
 <body>
   <h1>DeepSeek Provider Setup</h1>
   <p>Submit a DeepSeek API key to <code>POST /login/deepseek/start</code> as JSON:</p>
-  <pre>{"api_key":"YOUR_DEEPSEEK_API_KEY","label":"optional","base_url":"https://api.deepseek.com"}</pre>
+  <pre>{"api_key":"YOUR_API_KEY","label":"optional","base_url":"https://api.deepseek.com"}</pre>
   <p>The gateway validates the key against <code>/models</code> before saving it.</p>
 </body>
 </html>"#
