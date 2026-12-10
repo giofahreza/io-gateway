@@ -167,6 +167,7 @@ const MOBILE_RATE_LIMIT_RESET_CREDIT_SCALAR_KEYS: [&str; 10] = [
 struct AppState {
     cfg: Arc<Config>,
     config_path: PathBuf,
+    model_name_overrides: Arc<Mutex<ModelNameOverrides>>,
     rr: Arc<Mutex<usize>>,
     agw_rr: Arc<Mutex<usize>>,
     gemini_rr: Arc<Mutex<usize>>,
@@ -483,6 +484,7 @@ mod api_key_registry_tests {
             disabled_files: None,
             admin_auth: admin_auth::AdminAuthConfig::default(),
             oauth: target::oauth::OAuthConfig::default(),
+            model_name_overrides: ModelNameOverrides::default(),
             codex_reset_credit_app_server: CodexResetCreditAppServerConfig::default(),
             request_body_limit_enabled: default_request_body_limit_enabled(),
             max_request_body_bytes: default_max_request_body_bytes(),
@@ -896,6 +898,236 @@ enum SourceApi {
     Claude,
 }
 
+impl ModelNameOverrides {
+    fn replacement(&self, source_api: SourceApi, requested_model: &str) -> Option<&str> {
+        let api_overrides = match source_api {
+            SourceApi::V1 => &self.apis.v1,
+            SourceApi::Codex => &self.apis.codex,
+            SourceApi::Claude => &self.apis.claude,
+        };
+        api_overrides
+            .get(requested_model)
+            .or_else(|| self.global.get(requested_model))
+            .map(String::as_str)
+    }
+}
+
+fn validate_model_name_overrides(overrides: &ModelNameOverrides) -> Result<(), String> {
+    let maps = [
+        ("global", &overrides.global),
+        ("apis.v1", &overrides.apis.v1),
+        ("apis.claude", &overrides.apis.claude),
+        ("apis.codex", &overrides.apis.codex),
+    ];
+    for (scope, mappings) in maps {
+        for (requested, replacement) in mappings {
+            if requested.trim().is_empty() {
+                return Err(format!(
+                    "model_name_overrides.{scope} cannot contain an empty model name"
+                ));
+            }
+            if requested.trim() != requested {
+                return Err(format!(
+                    "model_name_overrides.{scope}[{requested:?}] cannot have surrounding whitespace"
+                ));
+            }
+            if replacement.trim().is_empty() {
+                return Err(format!(
+                    "model_name_overrides.{scope}[{requested:?}] cannot have an empty replacement"
+                ));
+            }
+            let body = Bytes::from(
+                serde_json::to_vec(&serde_json::json!({"model": replacement.trim()}))
+                    .map_err(|err| err.to_string())?,
+            );
+            if let Err(err) = source::v1::provider::validate_provider_prefix_in_body(&body) {
+                return Err(format!(
+                    "model_name_overrides.{scope}[{requested:?}]: {}",
+                    err.message
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn apply_model_name_override(
+    body: Bytes,
+    overrides: &ModelNameOverrides,
+    source_api: SourceApi,
+) -> Bytes {
+    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return body;
+    };
+    let Some(model) = value
+        .as_object()
+        .and_then(|object| object.get("model"))
+        .and_then(serde_json::Value::as_str)
+    else {
+        return body;
+    };
+    let Some(replacement) = overrides.replacement(source_api, model.trim()) else {
+        return body;
+    };
+    let Some(object) = value.as_object_mut() else {
+        return body;
+    };
+    object.insert(
+        "model".to_string(),
+        serde_json::Value::String(replacement.trim().to_string()),
+    );
+    serde_json::to_vec(&value).map(Bytes::from).unwrap_or(body)
+}
+
+#[cfg(test)]
+mod model_name_override_tests {
+    use super::{
+        apply_model_name_override, validate_model_name_overrides, ApiModelNameOverrides,
+        ModelNameOverrides, SourceApi,
+    };
+    use axum::http::{HeaderMap, Method, Uri};
+    use bytes::Bytes;
+    use std::collections::HashMap;
+
+    fn overrides() -> ModelNameOverrides {
+        ModelNameOverrides {
+            global: HashMap::from([("claude-sonnet-5".to_string(), "cod:gpt-6-luna".to_string())]),
+            apis: ApiModelNameOverrides {
+                claude: HashMap::from([(
+                    "claude-sonnet-5".to_string(),
+                    "cld:claude-sonnet-5".to_string(),
+                )]),
+                ..ApiModelNameOverrides::default()
+            },
+        }
+    }
+
+    fn model_from(body: Bytes) -> String {
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap()["model"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn global_override_can_select_a_different_provider() {
+        let rewritten = apply_model_name_override(
+            Bytes::from_static(br#"{"model":"claude-sonnet-5","input":"hello"}"#),
+            &overrides(),
+            SourceApi::V1,
+        );
+        assert_eq!(model_from(rewritten.clone()), "cod:gpt-6-luna");
+
+        let uri: Uri = "/v1/responses".parse().unwrap();
+        let routed = crate::source::route_request(
+            "/v1/responses",
+            &uri,
+            &Method::POST,
+            &HeaderMap::new(),
+            rewritten,
+        )
+        .unwrap();
+        assert_eq!(routed.target, crate::source::TargetModel::Codex);
+        assert_eq!(model_from(routed.upstream_body), "gpt-6-luna");
+
+        let rewritten = apply_model_name_override(
+            Bytes::from_static(br#"{"model":"claude-sonnet-5","input":"hello"}"#),
+            &overrides(),
+            SourceApi::Codex,
+        );
+        let uri: Uri = "/codex/responses".parse().unwrap();
+        let routed = crate::source::route_request(
+            "/codex/responses",
+            &uri,
+            &Method::POST,
+            &HeaderMap::new(),
+            rewritten,
+        )
+        .unwrap();
+        assert_eq!(routed.target, crate::source::TargetModel::Codex);
+        assert_eq!(model_from(routed.upstream_body), "gpt-6-luna");
+    }
+
+    #[test]
+    fn api_specific_mapping_takes_precedence_over_the_global_mapping() {
+        let rewritten = apply_model_name_override(
+            Bytes::from_static(
+                br#"{"model":"claude-sonnet-5","max_tokens":20,"messages":[{"role":"user","content":"hello"}]}"#,
+            ),
+            &overrides(),
+            SourceApi::Claude,
+        );
+        assert_eq!(model_from(rewritten.clone()), "cld:claude-sonnet-5");
+
+        let uri: Uri = "/claude/v1/messages".parse().unwrap();
+        let routed = crate::source::route_request(
+            "/claude/v1/messages",
+            &uri,
+            &Method::POST,
+            &HeaderMap::new(),
+            rewritten,
+        )
+        .unwrap();
+        assert_eq!(routed.target, crate::source::TargetModel::Claude);
+        assert_eq!(model_from(routed.upstream_body), "claude-sonnet-5");
+    }
+
+    #[test]
+    fn no_match_or_non_json_body_is_left_unchanged() {
+        let body = Bytes::from_static(br#"{"model":"other-model"}"#);
+        assert_eq!(
+            apply_model_name_override(body.clone(), &overrides(), SourceApi::V1),
+            body
+        );
+        let body = Bytes::from_static(br#"{"model":"Claude-sonnet-5"}"#);
+        assert_eq!(
+            apply_model_name_override(body.clone(), &overrides(), SourceApi::V1),
+            body
+        );
+        let body = Bytes::from_static(b"not json");
+        assert_eq!(
+            apply_model_name_override(body.clone(), &overrides(), SourceApi::V1),
+            body
+        );
+    }
+
+    #[test]
+    fn config_deserializes_global_and_api_scopes() {
+        let parsed: ModelNameOverrides = serde_json::from_value(serde_json::json!({
+            "global": { "claude-sonnet-5": "cod:gpt-6-luna" },
+            "apis": {
+                "v1": {},
+                "claude": { "claude-sonnet-5": "cld:claude-sonnet-5" },
+                "codex": {}
+            }
+        }))
+        .unwrap();
+        assert_eq!(parsed.global["claude-sonnet-5"], "cod:gpt-6-luna");
+        assert_eq!(parsed.apis.claude["claude-sonnet-5"], "cld:claude-sonnet-5");
+        assert!(
+            serde_json::from_value::<ModelNameOverrides>(serde_json::json!({
+                "apis": { "openai": {} }
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn configuration_rejects_empty_replacements_and_unsupported_prefixes() {
+        let empty = ModelNameOverrides {
+            global: HashMap::from([("some-model".to_string(), " ".to_string())]),
+            ..ModelNameOverrides::default()
+        };
+        assert!(validate_model_name_overrides(&empty).is_err());
+
+        let unsupported = ModelNameOverrides {
+            global: HashMap::from([("some-model".to_string(), "openai:gpt-6-luna".to_string())]),
+            ..ModelNameOverrides::default()
+        };
+        assert!(validate_model_name_overrides(&unsupported).is_err());
+    }
+}
+
 /// Render gateway-originated policy errors in the protocol spoken by the
 /// client. Upstream adapters already have their own response translation, but
 /// failures raised before dispatch must not degrade a Claude request into
@@ -1164,6 +1396,9 @@ struct Config {
     admin_auth: admin_auth::AdminAuthConfig,
     #[serde(default)]
     oauth: target::oauth::OAuthConfig,
+    /// Exact client model names that should be rewritten before provider routing.
+    #[serde(default)]
+    model_name_overrides: ModelNameOverrides,
     /// Explicit configuration for the experimental local Codex App Server
     /// reset-credit adapter. Leaving it unset keeps automation disabled
     /// rather than falling back to an undocumented direct backend call.
@@ -1187,6 +1422,26 @@ struct Config {
     upstream_read_timeout_seconds: u64,
     #[serde(default = "default_upstream_first_event_timeout_seconds")]
     upstream_first_event_timeout_seconds: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+struct ModelNameOverrides {
+    /// Applied to requests from every client API unless that API has a match.
+    global: HashMap<String, String>,
+    /// API-specific names replace the global mapping for the same requested name.
+    apis: ApiModelNameOverrides,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+struct ApiModelNameOverrides {
+    /// OpenAI-compatible endpoints under `/v1` (including Chat Completions).
+    v1: HashMap<String, String>,
+    /// Anthropic Messages endpoints under `/claude`.
+    claude: HashMap<String, String>,
+    /// Codex endpoints under `/codex`.
+    codex: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -2209,6 +2464,7 @@ async fn main() {
     let state = AppState {
         cfg: cfg.clone(),
         config_path,
+        model_name_overrides: Arc::new(Mutex::new(load_model_name_overrides(cfg.as_ref()))),
         rr: Arc::new(Mutex::new(0)),
         agw_rr: Arc::new(Mutex::new(0)),
         gemini_rr: Arc::new(Mutex::new(0)),
@@ -2306,6 +2562,10 @@ async fn main() {
         .route("/admin/api-keys/create", any(admin_api_keys_create_route))
         .route("/admin/api-keys/access", any(admin_api_keys_access_route))
         .route("/admin/api-keys/revoke", any(admin_api_keys_revoke_route))
+        .route(
+            "/admin/model-name-overrides",
+            any(admin_model_name_overrides_route),
+        )
         .route(
             "/admin/claude/reset-credit-automation",
             any(admin_claude_reset_credit_automation_route),
@@ -3331,6 +3591,53 @@ async fn dashboard() -> impl IntoResponse {
       }
       .settings-panel[hidden] {
         display: none;
+      }
+      .model-override-list {
+        display: grid;
+        gap: 8px;
+        margin-top: 12px;
+      }
+      .model-override-row {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+        align-items: end;
+        gap: 10px;
+        padding: 10px;
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        background: var(--surface-alt);
+      }
+      .model-override-row label {
+        display: grid;
+        gap: 6px;
+        min-width: 0;
+      }
+      .model-override-row input {
+        width: 100%;
+        min-width: 0;
+      }
+      .model-override-empty {
+        margin: 0;
+        padding: 14px;
+        border: 1px dashed var(--border);
+        border-radius: 10px;
+        color: var(--muted);
+      }
+      .model-override-toolbar {
+        display: grid;
+        grid-template-columns: minmax(200px, 320px) minmax(0, 1fr);
+        align-items: end;
+        gap: 14px;
+        margin-top: 14px;
+      }
+      .model-override-example {
+        margin: 0;
+        color: var(--muted);
+        font-size: 13px;
+        line-height: 1.5;
+      }
+      .model-override-example code {
+        color: var(--text);
       }
       .api-key-create-row {
         display: grid;
@@ -5471,7 +5778,7 @@ async fn dashboard() -> impl IntoResponse {
         background: var(--surface);
       }
       .settings-modal-head .settings-tabs {
-        grid-template-columns: repeat(5, minmax(0, 1fr));
+        grid-template-columns: repeat(6, minmax(0, 1fr));
         margin: 10px 0 0;
       }
       @media (max-width: 768px) {
@@ -5497,6 +5804,16 @@ async fn dashboard() -> impl IntoResponse {
           min-height: 40px;
           padding: 8px 12px;
           white-space: nowrap;
+        }
+        .model-override-toolbar {
+          grid-template-columns: minmax(0, 1fr);
+        }
+        .model-override-row {
+          grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+        }
+        .model-override-row > button {
+          grid-column: 1 / -1;
+          justify-self: end;
         }
       }
     </style>
@@ -5781,6 +6098,11 @@ async fn dashboard() -> impl IntoResponse {
       let adminApiKeyRequired = false;
       let adminAuthEpoch = 0;
       let dashboardIntervalsStarted = false;
+      let modelNameOverrideDraft = null;
+      let modelNameOverrideScope = 'global';
+      let modelNameOverrideLoaded = false;
+      let modelNameOverrideLoading = false;
+      let modelNameOverrideLoadError = '';
       let lastQuota = new Map();
       let lastAgwQuota = new Map();
       let lastGeminiQuota = new Map();
@@ -6181,9 +6503,182 @@ async fn dashboard() -> impl IntoResponse {
       function resetProviderDashboardSettings() {
         saveAndRenderProviderDashboardSettings(normalizeProviderDashboardSettings(null));
       }
+      function normalizeModelNameOverrideDraft(overrides) {
+        function rows(value) {
+          if (!value || typeof value !== 'object' || Array.isArray(value)) return [];
+          return Object.entries(value)
+            .sort(function(left, right) { return left[0].localeCompare(right[0]); })
+            .map(function(entry) {
+              return {
+                requested_model: String(entry[0]),
+                replacement: entry[1] == null ? '' : String(entry[1])
+              };
+            });
+        }
+        var source = overrides && typeof overrides === 'object' ? overrides : {};
+        var apis = source.apis && typeof source.apis === 'object' ? source.apis : {};
+        return {
+          global: rows(source.global),
+          apis: {
+            v1: rows(apis.v1),
+            claude: rows(apis.claude),
+            codex: rows(apis.codex)
+          }
+        };
+      }
+      function modelNameOverrideRowsForScope() {
+        if (!modelNameOverrideDraft) return [];
+        return modelNameOverrideScope === 'global'
+          ? modelNameOverrideDraft.global
+          : modelNameOverrideDraft.apis[modelNameOverrideScope];
+      }
+      function renderModelNameOverrideRows() {
+        var container = document.getElementById('modelOverrideRows');
+        if (!container) return;
+        container.replaceChildren();
+        var rows = modelNameOverrideRowsForScope();
+        if (!rows.length) {
+          var empty = document.createElement('p');
+          empty.className = 'model-override-empty';
+          empty.textContent = modelNameOverrideLoaded
+            ? 'No model names are overridden for this scope.'
+            : modelNameOverrideLoadError || 'Loading model name overrides…';
+          container.appendChild(empty);
+          return;
+        }
+        rows.forEach(function(entry, index) {
+          var row = document.createElement('div');
+          row.className = 'model-override-row';
+          [
+            ['requested_model', 'Client model name', 'claude-sonnet-5'],
+            ['replacement', 'Routed model name', 'cod:gpt-6-luna']
+          ].forEach(function(field) {
+            var label = document.createElement('label');
+            label.textContent = field[1];
+            var input = document.createElement('input');
+            input.type = 'text';
+            input.autocomplete = 'off';
+            input.spellcheck = false;
+            input.placeholder = field[2];
+            input.value = entry[field[0]];
+            input.dataset.field = field[0];
+            input.addEventListener('input', function() {
+              entry[field[0]] = input.value;
+              remove.setAttribute('aria-label', entry.requested_model
+                ? 'Remove mapping for ' + entry.requested_model
+                : 'Remove empty mapping');
+            });
+            label.appendChild(input);
+            row.appendChild(label);
+          });
+          var remove = document.createElement('button');
+          remove.type = 'button';
+          remove.className = 'mini-btn secondary-button';
+          remove.textContent = 'Remove';
+          remove.setAttribute('aria-label', entry.requested_model
+            ? 'Remove mapping for ' + entry.requested_model
+            : 'Remove empty mapping');
+          remove.addEventListener('click', function() {
+            modelNameOverrideRowsForScope().splice(index, 1);
+            renderModelNameOverrideRows();
+          });
+          row.appendChild(remove);
+          container.appendChild(row);
+        });
+      }
+      function modelNameOverridePayload() {
+        var payload = { global: {}, apis: { v1: {}, claude: {}, codex: {} } };
+        var scopes = [
+          ['global', modelNameOverrideDraft.global],
+          ['v1', modelNameOverrideDraft.apis.v1],
+          ['claude', modelNameOverrideDraft.apis.claude],
+          ['codex', modelNameOverrideDraft.apis.codex]
+        ];
+        scopes.forEach(function(scope) {
+          var seen = new Set();
+          scope[1].forEach(function(entry) {
+            var requested = String(entry.requested_model || '').trim();
+            var replacement = String(entry.replacement || '').trim();
+            if (!requested || !replacement) {
+              throw new Error('Complete both model names in every mapping, or remove the empty row.');
+            }
+            if (seen.has(requested)) {
+              throw new Error('The client model name “' + requested + '” appears more than once in ' + scope[0] + '.');
+            }
+            seen.add(requested);
+            if (scope[0] === 'global') payload.global[requested] = replacement;
+            else payload.apis[scope[0]][requested] = replacement;
+          });
+        });
+        return payload;
+      }
+      async function loadModelNameOverrides() {
+        if (modelNameOverrideLoaded || modelNameOverrideLoading) {
+          renderModelNameOverrideRows();
+          return;
+        }
+        modelNameOverrideLoading = true;
+        modelNameOverrideLoadError = '';
+        setText('modelOverrideStatus', 'Loading model name overrides…');
+        try {
+          var response = await adminFetch('/admin/model-name-overrides', { cache: 'no-store' });
+          if (!response) return;
+          var data = await response.json().catch(function() { return {}; });
+          if (!response.ok || !data.ok) {
+            throw new Error(data.message || ('Request failed (' + response.status + ')'));
+          }
+          modelNameOverrideDraft = normalizeModelNameOverrideDraft(data.overrides);
+          modelNameOverrideLoaded = true;
+          modelNameOverrideLoadError = '';
+          renderModelNameOverrideRows();
+          setText('modelOverrideStatus', 'Overrides are active for new requests.');
+        } catch (error) {
+          modelNameOverrideLoadError = 'Could not load model name overrides.';
+          renderModelNameOverrideRows();
+          setText('modelOverrideStatus', error && error.message || 'Could not load model name overrides.');
+        } finally {
+          modelNameOverrideLoading = false;
+        }
+      }
+      function addModelNameOverride() {
+        if (!modelNameOverrideDraft) return;
+        modelNameOverrideRowsForScope().push({ requested_model: '', replacement: '' });
+        renderModelNameOverrideRows();
+        var inputs = document.querySelectorAll('#modelOverrideRows input[data-field="requested_model"]');
+        if (inputs.length) inputs[inputs.length - 1].focus();
+        setText('modelOverrideStatus', '');
+      }
+      async function saveModelNameOverrides() {
+        if (!modelNameOverrideDraft || modelNameOverrideLoading) return;
+        var button = document.getElementById('saveModelOverridesBtn');
+        button.disabled = true;
+        try {
+          var payload = modelNameOverridePayload();
+          setText('modelOverrideStatus', 'Saving model name overrides…');
+          var response = await adminFetch('/admin/model-name-overrides', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+          });
+          if (!response) return;
+          var data = await response.json().catch(function() { return {}; });
+          if (!response.ok || !data.ok) {
+            throw new Error(data.message || ('Save failed (' + response.status + ')'));
+          }
+          modelNameOverrideDraft = normalizeModelNameOverrideDraft(data.overrides);
+          renderModelNameOverrideRows();
+          setText('modelOverrideStatus', 'Saved. Changes apply immediately to new requests.');
+        } catch (error) {
+          setText('modelOverrideStatus', error && error.message || 'Could not save model name overrides.');
+        } finally {
+          button.disabled = false;
+        }
+      }
       function setAppSettingsTab(tab) {
         var target = tab === 'notifications'
           ? 'notifications'
+          : tab === 'model-names'
+            ? 'model-names'
           : tab === 'reset-credits'
             ? 'reset-credits'
           : tab === 'api-keys'
@@ -6207,6 +6702,7 @@ async fn dashboard() -> impl IntoResponse {
           }, 0);
         }
         if (target === 'test-api') prepareTestApiPanel();
+        if (target === 'model-names') loadModelNameOverrides();
         if (target === 'reset-credits') { loadCodexResetCreditAutomation(); loadClaudeResetAutomation(); }
       }
       async function loadNotificationSettings() {
@@ -11152,6 +11648,7 @@ async fn dashboard() -> impl IntoResponse {
         <h2 id="appSettingsTitle" style="margin-top:0;">Settings</h2>
         <div class="settings-tabs" role="tablist" aria-label="Settings sections">
           <button type="button" class="settings-tab is-active" role="tab" aria-selected="true" aria-controls="settingsDashboardPanel" data-settings-tab="dashboard">Dashboard</button>
+          <button type="button" class="settings-tab" role="tab" aria-selected="false" aria-controls="settingsModelNamesPanel" data-settings-tab="model-names">Model names</button>
           <button type="button" class="settings-tab" role="tab" aria-selected="false" aria-controls="settingsTestApiPanel" data-settings-tab="test-api">Test API</button>
           <button type="button" class="settings-tab" role="tab" aria-selected="false" aria-controls="settingsApiKeysPanel" data-settings-tab="api-keys">API Keys</button>
           <button type="button" class="settings-tab" role="tab" aria-selected="false" aria-controls="settingsResetCreditsPanel" data-settings-tab="reset-credits">Reset credits</button>
@@ -11174,6 +11671,30 @@ async fn dashboard() -> impl IntoResponse {
           <div id="appSettingsStatus" class="muted" style="margin-top:10px;"></div>
           <div class="modal-actions" style="margin-top:12px;">
             <button type="button" id="resetProviderSettingsBtn" class="secondary-button">Reset default</button>
+          </div>
+        </div>
+        <div id="settingsModelNamesPanel" class="settings-panel" role="tabpanel" data-settings-panel="model-names" hidden>
+          <div class="settings-block">
+            <div class="settings-block-title"><span>Model name overrides</span></div>
+            <p class="model-override-example">Rewrite an exact client model name before provider routing. For example, <code>claude-sonnet-5</code> → <code>cod:gpt-6-luna</code>. API-specific mappings take precedence over a global mapping. Changes apply immediately to new requests.</p>
+            <div class="model-override-toolbar">
+              <div class="custom-model-form-row">
+                <label for="modelOverrideScope">Apply to</label>
+                <select id="modelOverrideScope">
+                  <option value="global">Global · all APIs</option>
+                  <option value="v1">OpenAI-compatible · /v1</option>
+                  <option value="claude">Anthropic Messages · /claude</option>
+                  <option value="codex">Codex · /codex</option>
+                </select>
+              </div>
+              <p class="model-override-example">Use a provider prefix such as <code>cod:</code> or <code>cld:</code> to route the replacement to another provider.</p>
+            </div>
+            <div id="modelOverrideRows" class="model-override-list" aria-label="Model name mappings"></div>
+            <div class="modal-actions" style="margin-top:12px;">
+              <button type="button" id="addModelOverrideBtn" class="secondary-button">Add mapping</button>
+              <button type="button" id="saveModelOverridesBtn">Save overrides</button>
+            </div>
+            <div id="modelOverrideStatus" class="muted" style="margin-top:10px;" role="status" aria-live="polite"></div>
           </div>
         </div>
         <div id="settingsTestApiPanel" class="settings-panel" role="tabpanel" data-settings-panel="test-api" hidden>
@@ -11497,6 +12018,13 @@ async fn dashboard() -> impl IntoResponse {
       });
       document.getElementById('closeAppSettingsModalBtn').addEventListener('click', closeAppSettingsModal);
       document.getElementById('resetProviderSettingsBtn').addEventListener('click', resetProviderDashboardSettings);
+      document.getElementById('modelOverrideScope').addEventListener('change', function(event) {
+        modelNameOverrideScope = event.target.value;
+        renderModelNameOverrideRows();
+        setText('modelOverrideStatus', '');
+      });
+      document.getElementById('addModelOverrideBtn').addEventListener('click', addModelNameOverride);
+      document.getElementById('saveModelOverridesBtn').addEventListener('click', saveModelNameOverrides);
       document.querySelectorAll('[data-settings-tab]').forEach(function(button) {
         button.addEventListener('click', function() {
           setAppSettingsTab(button.getAttribute('data-settings-tab'));
@@ -13267,6 +13795,71 @@ async fn admin_account_routing_route(
     .into_response()
 }
 
+async fn admin_model_name_overrides_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    method: Method,
+    body: Bytes,
+) -> Response {
+    if let Some(response) = require_admin_session_json(&state, &headers) {
+        return response;
+    }
+
+    match method {
+        Method::GET => axum::Json(serde_json::json!({
+            "ok": true,
+            "overrides": state.model_name_overrides.lock().unwrap().clone()
+        }))
+        .into_response(),
+        Method::POST => {
+            let mut next: ModelNameOverrides = match serde_json::from_slice(&body) {
+                Ok(overrides) => overrides,
+                Err(err) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        axum::Json(serde_json::json!({
+                            "ok": false,
+                            "message": format!("invalid model name overrides JSON: {err}")
+                        })),
+                    )
+                        .into_response();
+                }
+            };
+            if let Err(message) = validate_model_name_overrides(&next) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    axum::Json(serde_json::json!({ "ok": false, "message": message })),
+                )
+                    .into_response();
+            }
+            trim_model_name_override_replacements(&mut next);
+
+            let mut current = state.model_name_overrides.lock().unwrap();
+            if let Err(err) = save_model_name_overrides(state.cfg.as_ref(), &next) {
+                error!("failed to save model name overrides: {}", err);
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    axum::Json(serde_json::json!({
+                        "ok": false,
+                        "message": "failed to save model name overrides"
+                    })),
+                )
+                    .into_response();
+            }
+            *current = next.clone();
+            axum::Json(serde_json::json!({ "ok": true, "overrides": next })).into_response()
+        }
+        _ => (
+            StatusCode::METHOD_NOT_ALLOWED,
+            axum::Json(serde_json::json!({
+                "ok": false,
+                "message": "model name overrides supports GET and POST"
+            })),
+        )
+            .into_response(),
+    }
+}
+
 async fn admin_account_routing_priority_route(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -13703,6 +14296,8 @@ async fn admin_test_api_route(
     }
 
     let body = Bytes::from(serde_json::to_vec(&request_body).unwrap_or_default());
+    let overrides = state.model_name_overrides.lock().unwrap().clone();
+    let body = apply_model_name_override(body, &overrides, SourceApi::V1);
     let mut model_headers = internal_proxy_api_headers(&state);
     model_headers.insert(
         axum::http::header::CONTENT_TYPE,
@@ -15373,6 +15968,80 @@ fn account_routing_settings_path(cfg: &Config) -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
         .join("account-routing.json")
+}
+
+fn model_name_overrides_path(cfg: &Config) -> PathBuf {
+    cfg.auth_dir
+        .as_deref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("model-name-overrides.json")
+}
+
+fn load_model_name_overrides(cfg: &Config) -> ModelNameOverrides {
+    let path = model_name_overrides_path(cfg);
+    let config_overrides = cfg.model_name_overrides.clone();
+    let data = match std::fs::read_to_string(&path) {
+        Ok(data) => data,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return config_overrides,
+        Err(err) => {
+            warn!(
+                "failed to read model name overrides at {}: {}",
+                path.display(),
+                err
+            );
+            return config_overrides;
+        }
+    };
+    match serde_json::from_str::<ModelNameOverrides>(&data) {
+        Ok(mut overrides) => match validate_model_name_overrides(&overrides) {
+            Ok(()) => {
+                trim_model_name_override_replacements(&mut overrides);
+                overrides
+            }
+            Err(err) => {
+                warn!(
+                    "ignoring invalid model name overrides at {}: {}",
+                    path.display(),
+                    err
+                );
+                config_overrides
+            }
+        },
+        Err(err) => {
+            warn!(
+                "ignoring invalid model name overrides at {}: {}",
+                path.display(),
+                err
+            );
+            config_overrides
+        }
+    }
+}
+
+fn save_model_name_overrides(cfg: &Config, overrides: &ModelNameOverrides) -> Result<(), String> {
+    let path = model_name_overrides_path(cfg);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|err| format!("failed to create model name overrides dir: {err}"))?;
+    }
+    let data = serde_json::to_vec_pretty(overrides)
+        .map_err(|err| format!("failed to serialize model name overrides: {err}"))?;
+    std::fs::write(&path, data)
+        .map_err(|err| format!("failed to write model name overrides: {err}"))
+}
+
+fn trim_model_name_override_replacements(overrides: &mut ModelNameOverrides) {
+    for mappings in [
+        &mut overrides.global,
+        &mut overrides.apis.v1,
+        &mut overrides.apis.claude,
+        &mut overrides.apis.codex,
+    ] {
+        for replacement in mappings.values_mut() {
+            *replacement = replacement.trim().to_string();
+        }
+    }
 }
 
 fn account_labels_path(cfg: &Config) -> PathBuf {
@@ -18153,6 +18822,8 @@ async fn proxy(
         }
     }
 
+    let overrides = state.model_name_overrides.lock().unwrap().clone();
+    let body_bytes = apply_model_name_override(body_bytes, &overrides, source_api);
     let routed = match route_request(&raw_path, &uri, &method, &headers, body_bytes) {
         Ok(r) => r,
         Err(e) => {
@@ -29638,6 +30309,8 @@ fn load_config(config_path: &FsPath) -> (Config, PathBuf) {
     let data = std::fs::read_to_string(&config_path)
         .unwrap_or_else(|err| panic!("failed to read config {}: {err}", config_path.display()));
     let mut cfg: Config = serde_json::from_str(&data)
+        .unwrap_or_else(|err| panic!("invalid config {}: {err}", config_path.display()));
+    validate_model_name_overrides(&cfg.model_name_overrides)
         .unwrap_or_else(|err| panic!("invalid config {}: {err}", config_path.display()));
     validate_implicit_auth_dir(
         &cfg,

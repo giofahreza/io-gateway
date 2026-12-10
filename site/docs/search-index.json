@@ -201,11 +201,12 @@
       "headings": [
         "Start local",
         "Important fields",
+        "Model name overrides",
         "Codex reset-credit App Server",
         "Admin auth environment overrides",
         "Security notes"
       ],
-      "excerpt": "Configuration controls the HTTP listener, upstream defaults, credential directory, dashboard authentication, proxy trust, and retention settings. Start local { \"listen\": \"127.0.0.1:8319\", \"upstream_base\": \"https://chatgpt.com/backend-api/codex\", \"proxy_api_key\": \"your-shared-proxy-key\", \"tokens\": [], \"auth_dir\": \"./auths\" } A local listener is the safe first"
+      "excerpt": "Configuration controls the HTTP listener, upstream defaults, credential directory, model-name overrides, dashboard authentication, proxy trust, and retention settings. Start local { \"listen\": \"127.0.0.1:8319\", \"upstream_base\": \"https://chatgpt.com/backend-api/codex\", \"proxy_api_key\": \"your-shared-proxy-key\", \"tokens\": [], \"auth_dir\": \"./auths\", \"model_name_o"
     },
     {
       "title": "API keys",
@@ -252,6 +253,7 @@
       "headings": [
         "Choose the client surface",
         "Selection order",
+        "Override a model name globally or per API",
         "Force a provider when the name is ambiguous",
         "Choose the right control"
       ],

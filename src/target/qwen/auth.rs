@@ -1377,6 +1377,7 @@ mod tests {
                 upstream_first_event_timeout_seconds:
                     crate::default_upstream_first_event_timeout_seconds(),
                 codex_reset_credit_app_server: crate::CodexResetCreditAppServerConfig::default(),
+                model_name_overrides: Default::default(),
                 oauth: super::super::super::oauth::OAuthConfig {
                     providers: super::super::super::oauth::OAuthProvidersConfig {
                         qwen: super::super::super::oauth::OAuthProviderOverride {
@@ -1404,6 +1405,7 @@ mod tests {
             let state = crate::AppState {
                 cfg: Arc::new(cfg),
                 config_path: PathBuf::from("config.json"),
+                model_name_overrides: Arc::new(Mutex::new(crate::ModelNameOverrides::default())),
                 rr: Arc::new(Mutex::new(0)),
                 agw_rr: Arc::new(Mutex::new(0)),
                 gemini_rr: Arc::new(Mutex::new(0)),

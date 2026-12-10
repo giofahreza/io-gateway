@@ -1368,6 +1368,7 @@ mod tests {
             disabled_files: None,
             admin_auth: Default::default(),
             oauth: Default::default(),
+            model_name_overrides: Default::default(),
             codex_reset_credit_app_server: Default::default(),
             max_request_body_bytes: crate::default_max_request_body_bytes(),
             request_body_limit_enabled: crate::default_request_body_limit_enabled(),

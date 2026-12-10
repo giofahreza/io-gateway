@@ -614,20 +614,24 @@ curl -sS "$IO_GATEWAY_URL/v1/models" \\
     appliesTo: "Server configuration",
     storage: "config.json and environment variables",
     introduced: docsVersion,
-    updated,
+    updated: "December 10, 2026",
     categories: ["Reference", "Configuration"],
     keywords: "config json env admin auth proxy api key totp secure cookies trusted proxy codex app server reset credit profiles",
     summary: "Core config.json fields, environment overrides, dashboard auth, proxy safety, and optional Codex App Server reset-credit profiles.",
     seeAlso: ["quick-start", "deployment", "troubleshooting"],
     body: `
-      <p class="docs-lead">Configuration controls the HTTP listener, upstream defaults, credential directory, dashboard authentication, proxy trust, and retention settings.</p>
+      <p class="docs-lead">Configuration controls the HTTP listener, upstream defaults, credential directory, model-name overrides, dashboard authentication, proxy trust, and retention settings.</p>
       <h2>Start local</h2>
       <pre><code>{
   "listen": "127.0.0.1:8319",
   "upstream_base": "https://chatgpt.com/backend-api/codex",
   "proxy_api_key": "your-shared-proxy-key",
   "tokens": [],
-  "auth_dir": "./auths"
+  "auth_dir": "./auths",
+  "model_name_overrides": {
+    "global": {},
+    "apis": { "v1": {}, "claude": {}, "codex": {} }
+  }
 }</code></pre>
       <p>A local listener is the safe first-run default. It keeps the dashboard and client API on the same machine until you deliberately place the gateway behind an authenticated HTTPS proxy.</p>
       <h2>Important fields</h2>
@@ -635,12 +639,26 @@ curl -sS "$IO_GATEWAY_URL/v1/models" \\
         <tr><td><code>listen</code></td><td>Socket address for the dashboard and API server.</td></tr>
         <tr><td><code>proxy_api_key</code></td><td>Shared key for client API requests unless managed API keys are used.</td></tr>
         <tr><td><code>auth_dir</code></td><td>Directory where provider credential files are stored.</td></tr>
+        <tr><td><code>model_name_overrides</code></td><td>Exact model-name rewrites applied globally or to one client API before provider routing.</td></tr>
         <tr><td><code>disabled_files</code></td><td>Credential files that should load but start disabled.</td></tr>
         <tr><td><code>codex_reset_credit_app_server</code></td><td>Optional explicit local Codex App Server configuration for reset-credit automation and manual redemption.</td></tr>
         <tr><td><code>admin_auth</code></td><td>Dashboard authentication: a TOTP secret, optional separate admin API key, cookie security, and session lifetime.</td></tr>
         <tr><td><code>trusted_proxy</code></td><td>Enable only behind a reverse proxy that sanitizes forwarded IP headers.</td></tr>
         <tr><td><code>history_retention_days</code></td><td>How long usage history remains available for charts and summaries.</td></tr>
       </tbody></table></div>
+      <h2>Model name overrides</h2>
+      <p>Global mappings apply to every client API. A mapping under <code>apis.v1</code>, <code>apis.claude</code>, or <code>apis.codex</code> takes precedence for that API. These scopes correspond to <code>/v1/*</code>, <code>/claude/*</code>, and <code>/codex/*</code>. Names match exactly and are case-sensitive. Restart the gateway after changing this configuration.</p>
+      <pre><code>{
+  "model_name_overrides": {
+    "global": { "claude-sonnet-5": "cod:gpt-6-luna" },
+    "apis": {
+      "v1": {},
+      "claude": { "claude-sonnet-5": "cld:claude-sonnet-5" },
+      "codex": {}
+    }
+  }
+}</code></pre>
+      <p>This routes <code>claude-sonnet-5</code> to Codex by default and keeps it on Claude for Anthropic API requests. Replacement values use the normal routing rules: a provider prefix such as <code>cod:</code> forces a provider; without a prefix, the gateway infers it from the replacement name. Empty replacements and unsupported prefixes make the configuration invalid.</p>
       <h2>Codex reset-credit App Server</h2>
       <p>Reset-credit automation uses the documented local Codex App Server JSON-RPC account API, not <code>upstream_base</code> or the direct HTTP quota adapter. It is experimental and off until an administrator explicitly opts in with a trusted executable and a private managed profile for each stable account.</p>
       <pre><code>{
@@ -769,7 +787,7 @@ ADMIN_AUTH_SECURE_COOKIES=true</code></pre>
     type: "Explanation",
     appliesTo: "Model routing",
     introduced: docsVersion,
-    updated,
+    updated: "December 10, 2026",
     categories: ["Explanation", "Routing"],
     keywords: "routing models v1 responses chat completions claude messages prefix ctm alias failover",
     summary: "Understand gateway endpoints, model prefixes, custom aliases, failover, and routing rules.",
@@ -788,12 +806,25 @@ ADMIN_AUTH_SECURE_COOKIES=true</code></pre>
       <h2>Selection order</h2>
       <ol class="docs-steps compact">
         <li><span>1</span><div><strong>Accept the client key.</strong><p>The request must pass the shared gateway key or the managed API-key rules before any provider is contacted.</p></div></li>
-        <li><span>2</span><div><strong>Resolve the requested model.</strong><p>A natural model name selects its provider, a three-letter prefix forces one, and <code>ctm:</code> resolves a custom alias.</p></div></li>
+        <li><span>2</span><div><strong>Resolve the requested model.</strong><p>Configured exact-name overrides run first. Then a natural model name selects its provider, a three-letter prefix forces one, and <code>ctm:</code> resolves a custom alias.</p></div></li>
         <li><span>3</span><div><strong>Apply the boundary.</strong><p>Managed-key provider/account rules and input controls are applied to each concrete route target. Aliases are routing policies, not independent key-scope entries.</p></div></li>
         <li><span>4</span><div><strong>Build an eligible account pool.</strong><p>Disabled, failed, cooling-down, and quota-exhausted accounts are excluded before selection.</p></div></li>
         <li><span>5</span><div><strong>Use priority where present.</strong><p>Eligible priority accounts are selected before the normal pool for that provider.</p></div></li>
         <li><span>6</span><div><strong>Fail over and leave evidence.</strong><p>A custom alias may try another target; usage history records the resulting route so the decision can be checked.</p></div></li>
       </ol>
+      <h2>Override a model name globally or per API</h2>
+      <p>Use <code>model_name_overrides</code> in <code>config.json</code> or open <strong>Settings → Model names</strong> in the dashboard to keep a client-facing model name while routing it to another model. The global map applies to every API; <code>apis.v1</code>, <code>apis.claude</code>, and <code>apis.codex</code> override it for their matching client surface. Dashboard edits apply immediately and are stored in <code>model-name-overrides.json</code> under <code>auth_dir</code>; this file takes precedence over the config mapping once created. Direct config edits require a restart.</p>
+      <pre><code>{
+  "model_name_overrides": {
+    "global": { "claude-sonnet-5": "cod:gpt-6-luna" },
+    "apis": {
+      "v1": {},
+      "claude": { "claude-sonnet-5": "cld:claude-sonnet-5" },
+      "codex": {}
+    }
+  }
+}</code></pre>
+      <p>Here, all requests using <code>claude-sonnet-5</code> select Codex except requests sent through <code>/claude/*</code>, which select Claude. Match names are case-sensitive and each request is rewritten once. Replacement values follow the same prefix and provider-inference rules shown below.</p>
       <h2>Force a provider when the name is ambiguous</h2>
       <div class="docs-table-wrap"><table class="docs-table"><thead><tr><th>Prefix</th><th>Provider</th></tr></thead><tbody>
         <tr><td><code>cod:</code></td><td>Codex / OpenAI</td></tr>

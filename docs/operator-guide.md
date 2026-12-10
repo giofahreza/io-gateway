@@ -226,6 +226,14 @@ not the process working directory.
   "tokens": [],
   "auth_dir": "./auths",
   "disabled_files": [],
+  "model_name_overrides": {
+    "global": {},
+    "apis": {
+      "v1": {},
+      "claude": {},
+      "codex": {}
+    }
+  },
   "request_body_limit_enabled": false,
   "max_request_body_bytes": 16777216,
   "max_concurrent_requests": 128,
@@ -291,6 +299,31 @@ not the process working directory.
   reset-credit automation and manual redemption; it does not use
   `upstream_base`. See [Codex reset-credit automation](codex-reset-credit-automation.md)
   before enabling it.
+
+### Model name overrides
+
+`model_name_overrides` rewrites exact model names in request bodies before provider routing. A global entry applies to all client APIs. An entry under `apis.v1`, `apis.claude`, or `apis.codex` applies only to that API and takes precedence over a global entry for the same name. The API scopes correspond to `/v1/*`, `/claude/*`, and `/codex/*`.
+
+You can edit these mappings in the dashboard under **Settings → Model names**. Dashboard edits apply immediately to new requests and are stored in `model-name-overrides.json` under `auth_dir`; when that file exists, it takes precedence over `model_name_overrides` in `config.json`. Without a dashboard save, the gateway uses the config values. Direct edits to `config.json` require a restart.
+
+```json
+{
+  "model_name_overrides": {
+    "global": {
+      "claude-sonnet-5": "cod:gpt-6-luna"
+    },
+    "apis": {
+      "v1": {},
+      "claude": {
+        "claude-sonnet-5": "cld:claude-sonnet-5"
+      },
+      "codex": {}
+    }
+  }
+}
+```
+
+With this example, `claude-sonnet-5` routes to Codex by default, while requests through `/claude/*` keep using the Claude provider. Mapping names are case-sensitive and are applied once. Replacement values use the normal model routing rules: use a provider prefix such as `cod:` to force a provider, or omit it to let the gateway infer the provider from the replacement name. Empty replacements and unsupported prefixes make the configuration invalid.
 
 ### Codex reset-credit App Server
 

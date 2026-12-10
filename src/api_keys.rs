@@ -1215,6 +1215,7 @@ mod tests {
             disabled_files: None,
             admin_auth: crate::admin_auth::AdminAuthConfig::default(),
             oauth: crate::target::oauth::OAuthConfig::default(),
+            model_name_overrides: Default::default(),
             codex_reset_credit_app_server: crate::CodexResetCreditAppServerConfig::default(),
             request_body_limit_enabled: crate::default_request_body_limit_enabled(),
             max_request_body_bytes: crate::default_max_request_body_bytes(),
