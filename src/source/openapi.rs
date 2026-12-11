@@ -32,8 +32,6 @@ use utoipa_swagger_ui::Config;
         crate::source::v1::models_doc,
         crate::source::v1::model_doc,
         crate::source::v1::responses_create_doc,
-        crate::source::v1::responses_get_doc,
-        crate::source::v1::responses_delete_doc,
         crate::source::codex::models_doc,
         crate::source::codex::responses_doc,
         crate::source::claude::models_doc,

@@ -16,6 +16,11 @@ pub fn convert_messages(
     let response_mode = resolve_messages_mode(headers, &body);
     let body = crate::source::v1::provider::strip_provider_prefix_from_body(body);
     let upstream_body = convert_claude_messages_body(&body)?;
+    // Apply the same Codex-specific normalization used by the V1 route. In
+    // particular, the Codex upstream rejects `max_output_tokens`, so the
+    // Anthropic `max_tokens` field cannot be forwarded on this bridge.
+    let upstream_body =
+        crate::source::v1::codex::convert_openai_compat_body_to_codex(headers, upstream_body);
 
     Ok(RoutedRequest {
         target: TargetModel::Codex,
@@ -64,9 +69,6 @@ fn convert_claude_messages_body(body: &Bytes) -> Result<Bytes, RouteError> {
     output.insert("input".into(), Value::Array(input));
     output.insert("store".into(), Value::Bool(false));
     output.insert("stream".into(), Value::Bool(true));
-    if let Some(max_tokens) = request.get("max_tokens").and_then(Value::as_u64) {
-        output.insert("max_output_tokens".into(), json!(max_tokens));
-    }
     if let Some(tools) = request.get("tools").and_then(Value::as_array) {
         let tools = tools.iter().filter_map(convert_tool).collect::<Vec<_>>();
         if !tools.is_empty() {
@@ -343,7 +345,7 @@ mod tests {
         headers.insert("content-type", "application/json".parse().unwrap());
         let uri: Uri = "/claude/v1/messages?beta=true".parse().unwrap();
         let body = Bytes::from_static(br#"{
-            "model":"cod:gpt-6-luna",
+            "model":"cod:gpt-5.4",
             "stream":true,
             "system":[{"type":"text","text":"Follow the project rules."}],
             "messages":[
@@ -367,7 +369,7 @@ mod tests {
         );
 
         let value: Value = serde_json::from_slice(&routed.upstream_body).unwrap();
-        assert_eq!(value["model"], "gpt-6-luna");
+        assert_eq!(value["model"], "gpt-5.4");
         assert_eq!(value["instructions"], "Follow the project rules.");
         assert_eq!(value["input"][0]["content"][0]["type"], "input_text");
         assert_eq!(value["input"][1]["type"], "function_call");
@@ -375,8 +377,27 @@ mod tests {
         assert_eq!(value["input"][2]["type"], "function_call_output");
         assert_eq!(value["input"][2]["output"], "/tmp");
         assert_eq!(value["tools"][0]["parameters"]["type"], "object");
-        assert_eq!(value["max_output_tokens"], 4096);
+        assert!(value.get("max_output_tokens").is_none());
         assert!(value.get("metadata").is_none());
+    }
+
+    #[test]
+    fn claude_messages_does_not_send_codex_rejected_output_limit() {
+        let mut headers = HeaderMap::new();
+        headers.insert("content-type", "application/json".parse().unwrap());
+        let uri: Uri = "/claude/v1/messages".parse().unwrap();
+        let routed = convert_messages(
+            &uri,
+            &headers,
+            Bytes::from_static(
+                br#"{"model":"cod:gpt-5.4","messages":[{"role":"user","content":"hello"}],"max_tokens":4096}"#,
+            ),
+        )
+        .unwrap();
+
+        let value: Value = serde_json::from_slice(&routed.upstream_body).unwrap();
+        assert_eq!(value["model"], "gpt-5.4");
+        assert!(value.get("max_output_tokens").is_none());
     }
 
     #[test]

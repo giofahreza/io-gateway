@@ -696,7 +696,7 @@ mod tests {
     fn converts_responses_json_text_and_tools_to_anthropic_message() {
         let result = response_json_to_message(
             &json!({
-                "id":"resp_1", "model":"gpt-6-luna", "status":"completed",
+                "id":"resp_1", "model":"gpt-5.4", "status":"completed",
                 "output":[
                     {"type":"message","content":[{"type":"output_text","text":"Done."}]},
                     {"type":"function_call","call_id":"tool_1","name":"exec_command","arguments":"{\"cmd\":\"pwd\"}"}
@@ -717,10 +717,10 @@ mod tests {
     async fn streams_responses_text_and_tool_call_as_anthropic_events() {
         let source = futures_util::stream::iter(vec![
             Ok::<_, std::io::Error>(Bytes::from_static(
-                b"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6-luna\"}}\n\n",
+                b"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-5.4\"}}\n\n",
             )),
             Ok(Bytes::from_static(
-                b"data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"tool_1\",\"name\":\"exec_command\",\"arguments\":\"\"}}\n\ndata: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":\"{\\\"cmd\\\":\\\"pwd\\\"}\"}\n\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"tool_1\",\"name\":\"exec_command\",\"arguments\":\"{\\\"cmd\\\":\\\"pwd\\\"}\"}}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6-luna\",\"status\":\"completed\",\"output\":[{\"type\":\"function_call\"}],\"usage\":{\"output_tokens\":4}}}\n\n",
+                b"data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"tool_1\",\"name\":\"exec_command\",\"arguments\":\"\"}}\n\ndata: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":\"{\\\"cmd\\\":\\\"pwd\\\"}\"}\n\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"tool_1\",\"name\":\"exec_command\",\"arguments\":\"{\\\"cmd\\\":\\\"pwd\\\"}\"}}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-5.4\",\"status\":\"completed\",\"output\":[{\"type\":\"function_call\"}],\"usage\":{\"output_tokens\":4}}}\n\n",
             )),
         ]);
         let mut output = Box::pin(codex_sse_stream(source, "fallback".to_string()));
@@ -747,7 +747,7 @@ mod tests {
     #[tokio::test]
     async fn incomplete_tool_stream_does_not_finalize_a_partial_tool() {
         let source = futures_util::stream::iter(vec![Ok::<_, std::io::Error>(Bytes::from_static(
-            b"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6-luna\"}}\n\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"tool_1\",\"name\":\"exec_command\",\"arguments\":\"\"}}\n\ndata: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":\"{\\\"cmd\\\":\"pwd\"}\"}\n\ndata: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_1\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n",
+            b"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-5.4\"}}\n\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"tool_1\",\"name\":\"exec_command\",\"arguments\":\"\"}}\n\ndata: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":\"{\\\"cmd\\\":\"pwd\"}\"}\n\ndata: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_1\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n",
         ))]);
         let mut output = Box::pin(codex_sse_stream(source, "fallback".to_string()));
         let mut text = String::new();

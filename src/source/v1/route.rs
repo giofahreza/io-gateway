@@ -52,14 +52,16 @@ pub fn resolve(path: &str, method: &Method) -> Result<String, RouteError> {
         };
     }
     if upstream_path.starts_with("responses/") {
-        return if *method == Method::GET || *method == Method::DELETE {
-            Ok(upstream_path)
-        } else {
-            Err(RouteError {
-                status: StatusCode::METHOD_NOT_ALLOWED,
-                message: "method not allowed for v1 endpoint",
-            })
-        };
+        if *method == Method::GET || *method == Method::DELETE {
+            return Err(RouteError {
+                status: StatusCode::NOT_IMPLEMENTED,
+                message: "response retrieval and deletion are unavailable because responses are not stored",
+            });
+        }
+        return Err(RouteError {
+            status: StatusCode::METHOD_NOT_ALLOWED,
+            message: "method not allowed for v1 endpoint",
+        });
     }
     if upstream_path == "images/generations" {
         return if *method == Method::POST {
@@ -95,4 +97,19 @@ pub fn resolve(path: &str, method: &Method) -> Result<String, RouteError> {
         status: StatusCode::NOT_FOUND,
         message: "v1 endpoint not found",
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve;
+    use axum::http::{Method, StatusCode};
+
+    #[test]
+    fn response_retrieval_and_deletion_are_rejected_without_provider_dispatch() {
+        for method in [Method::GET, Method::DELETE] {
+            let error = resolve("/v1/responses/resp_123", &method).unwrap_err();
+            assert_eq!(error.status, StatusCode::NOT_IMPLEMENTED);
+            assert!(error.message.contains("responses are not stored"));
+        }
+    }
 }

@@ -318,6 +318,116 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_bare_openai_routes_use_the_same_v1_provider_dispatch() {
+        let mut headers = HeaderMap::new();
+        headers.insert("content-type", "application/json".parse().unwrap());
+
+        for (bare_path, versioned_path, body) in [
+            (
+                "/responses",
+                "/v1/responses",
+                br#"{"model":"cod:gpt-5.4","input":"hello","stream":false}"#.as_slice(),
+            ),
+            (
+                "/chat/completions",
+                "/v1/chat/completions",
+                br#"{"model":"cod:gpt-5.4","messages":[{"role":"user","content":"hello"}],"stream":false}"#.as_slice(),
+            ),
+            (
+                "/responses/compact",
+                "/v1/responses/compact",
+                br#"{"model":"cod:gpt-5.4","input":[]}"#.as_slice(),
+            ),
+            (
+                "/images/generations",
+                "/v1/images/generations",
+                br#"{"model":"grk:grok-4.1","prompt":"draw a cup"}"#.as_slice(),
+            ),
+            (
+                "/videos/generations",
+                "/v1/videos/generations",
+                br#"{"model":"min:t2v-01","prompt":"a short clip"}"#.as_slice(),
+            ),
+        ] {
+            let bare_uri: Uri = bare_path.parse().unwrap();
+            let versioned_uri: Uri = versioned_path.parse().unwrap();
+            let bare = route_request(
+                bare_path,
+                &bare_uri,
+                &Method::POST,
+                &headers,
+                Bytes::from_static(body),
+            )
+            .unwrap();
+            let versioned = route_request(
+                versioned_path,
+                &versioned_uri,
+                &Method::POST,
+                &headers,
+                Bytes::from_static(body),
+            )
+            .unwrap();
+
+            assert_eq!(bare.target, versioned.target, "{bare_path}");
+            assert_eq!(bare.upstream_path, versioned.upstream_path, "{bare_path}");
+            assert_eq!(bare.upstream_query, versioned.upstream_query, "{bare_path}");
+            assert_eq!(bare.upstream_body, versioned.upstream_body, "{bare_path}");
+            assert_eq!(bare.response_mode, versioned.response_mode, "{bare_path}");
+        }
+
+        for (bare_path, versioned_path) in [
+            ("/models", "/v1/models"),
+            ("/models/gpt-5.4", "/v1/models/gpt-5.4"),
+        ] {
+            for method in [Method::GET, Method::HEAD] {
+                let bare_uri: Uri = bare_path.parse().unwrap();
+                let versioned_uri: Uri = versioned_path.parse().unwrap();
+                let bare = route_request(
+                    bare_path,
+                    &bare_uri,
+                    &method,
+                    &HeaderMap::new(),
+                    Bytes::new(),
+                )
+                .unwrap();
+                let versioned = route_request(
+                    versioned_path,
+                    &versioned_uri,
+                    &method,
+                    &HeaderMap::new(),
+                    Bytes::new(),
+                )
+                .unwrap();
+                assert_eq!(bare.target, versioned.target);
+                assert_eq!(bare.upstream_path, versioned.upstream_path);
+            }
+        }
+
+        for (bare_path, versioned_path) in [("/videos/task-1", "/v1/videos/task-1")] {
+            let bare_uri: Uri = bare_path.parse().unwrap();
+            let versioned_uri: Uri = versioned_path.parse().unwrap();
+            let bare = route_request(
+                bare_path,
+                &bare_uri,
+                &Method::GET,
+                &HeaderMap::new(),
+                Bytes::new(),
+            )
+            .unwrap();
+            let versioned = route_request(
+                versioned_path,
+                &versioned_uri,
+                &Method::GET,
+                &HeaderMap::new(),
+                Bytes::new(),
+            )
+            .unwrap();
+            assert_eq!(bare.target, versioned.target);
+            assert_eq!(bare.upstream_path, versioned.upstream_path);
+        }
+    }
+
+    #[test]
     fn decodes_stringified_responses_input_array() {
         let transcript = serde_json::json!([
             {

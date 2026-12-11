@@ -525,6 +525,7 @@ curl -sS "$IO_GATEWAY_URL/v1/models" \\
         <li><strong>Weighted load balancing</strong> Give preferred targets more traffic while keeping backups available.</li>
         <li><strong>Fallback chains</strong> Try another target when a provider fails, cools down, or runs out of quota.</li>
       </ul>
+      <p>Use a model ID supported by each target provider. A target such as <code>cod:claude-sonnet-5</code> is rejected because the gateway does not translate Claude model names for Codex.</p>
       <h2>Example</h2>
       <pre><code>{
   "model": "ctm:research",
@@ -647,10 +648,10 @@ curl -sS "$IO_GATEWAY_URL/v1/models" \\
         <tr><td><code>history_retention_days</code></td><td>How long usage history remains available for charts and summaries.</td></tr>
       </tbody></table></div>
       <h2>Model name overrides</h2>
-      <p>Global mappings apply to every client API. A mapping under <code>apis.v1</code>, <code>apis.claude</code>, or <code>apis.codex</code> takes precedence for that API. These scopes correspond to <code>/v1/*</code>, <code>/claude/*</code>, and <code>/codex/*</code>. Names match exactly and are case-sensitive. Restart the gateway after changing this configuration.</p>
+      <p>Global mappings apply to every client API. A mapping under <code>apis.v1</code>, <code>apis.claude</code>, or <code>apis.codex</code> takes precedence for that API. These scopes correspond to <code>/v1/*</code>, <code>/claude/*</code>, and <code>/codex/*</code>. The Claude scope includes <code>/claude/responses</code>, which speaks the OpenAI Responses protocol. Names match exactly and are case-sensitive. Restart the gateway after changing this configuration.</p>
       <pre><code>{
   "model_name_overrides": {
-    "global": { "claude-sonnet-5": "cod:gpt-6-luna" },
+    "global": { "claude-sonnet-5": "cod:gpt-5.4" },
     "apis": {
       "v1": {},
       "claude": { "claude-sonnet-5": "cld:claude-sonnet-5" },
@@ -798,10 +799,12 @@ ADMIN_AUTH_SECURE_COOKIES=true</code></pre>
       <div class="docs-table-wrap"><table class="docs-table"><thead><tr><th>Client need</th><th>Gateway route</th></tr></thead><tbody>
         <tr><td>Discover models available to the caller</td><td><code>GET /v1/models</code></td></tr>
         <tr><td>OpenAI Responses API</td><td><code>POST /v1/responses</code></td></tr>
+        <tr><td>OpenAI Responses API through the Claude-prefixed surface</td><td><code>POST /claude/responses</code></td></tr>
         <tr><td>OpenAI Chat Completions API</td><td><code>POST /v1/chat/completions</code></td></tr>
         <tr><td>Anthropic Messages API</td><td><code>POST /claude/v1/messages</code> or <code>POST /claude/messages</code></td></tr>
         <tr><td>Codex-path catalog and responses</td><td><code>GET /codex/models</code> and <code>POST /codex/responses</code></td></tr>
       </tbody></table></div>
+      <p>Bare OpenAI-compatible paths such as <code>/responses</code>, <code>/chat/completions</code>, and <code>/models</code> remain available for backward compatibility. They use the same V1 routing and <code>apis.v1</code> model-name override scope as the corresponding <code>/v1/*</code> routes.</p>
       <p>Clients stay on one gateway base URL. Change the <code>model</code> field to select an upstream provider; do not invent a separate URL for every provider.</p>
       <h2>Selection order</h2>
       <ol class="docs-steps compact">
@@ -816,7 +819,7 @@ ADMIN_AUTH_SECURE_COOKIES=true</code></pre>
       <p>Use <code>model_name_overrides</code> in <code>config.json</code> or open <strong>Settings → Model names</strong> in the dashboard to keep a client-facing model name while routing it to another model. The global map applies to every API; <code>apis.v1</code>, <code>apis.claude</code>, and <code>apis.codex</code> override it for their matching client surface. Dashboard edits apply immediately and are stored in <code>model-name-overrides.json</code> under <code>auth_dir</code>; this file takes precedence over the config mapping once created. Direct config edits require a restart.</p>
       <pre><code>{
   "model_name_overrides": {
-    "global": { "claude-sonnet-5": "cod:gpt-6-luna" },
+    "global": { "claude-sonnet-5": "cod:gpt-5.4" },
     "apis": {
       "v1": {},
       "claude": { "claude-sonnet-5": "cld:claude-sonnet-5" },
@@ -825,6 +828,7 @@ ADMIN_AUTH_SECURE_COOKIES=true</code></pre>
   }
 }</code></pre>
       <p>Here, all requests using <code>claude-sonnet-5</code> select Codex except requests sent through <code>/claude/*</code>, which select Claude. Match names are case-sensitive and each request is rewritten once. Replacement values follow the same prefix and provider-inference rules shown below.</p>
+      <p>For Claude Messages traffic to use Codex, configure the exact requested name in <code>apis.claude</code> with a replacement such as <code>cod:&lt;Codex-supported-model-id&gt;</code>. The gateway strips the provider prefix before dispatch and does not infer a Codex model from a Claude model name. <code>/claude/responses</code> uses the same provider selection and prefix checks as <code>/v1/responses</code>, returns OpenAI-shaped Responses errors, and still uses the <code>apis.claude</code> override scope.</p>
       <h2>Force a provider when the name is ambiguous</h2>
       <div class="docs-table-wrap"><table class="docs-table"><thead><tr><th>Prefix</th><th>Provider</th></tr></thead><tbody>
         <tr><td><code>cod:</code></td><td>Codex / OpenAI</td></tr>

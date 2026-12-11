@@ -45,13 +45,26 @@ pub fn route_to_target(
         provider::validate_provider_prefix_in_body(&body)?;
         let target =
             provider::target_from_request_body(&body).unwrap_or(crate::source::TargetModel::Codex);
+        if upstream_path == "responses/compact" {
+            provider::validate_responses_compact_target(target)?;
+        }
+        if target == crate::source::TargetModel::Codex {
+            provider::validate_codex_model_prefix(&body)?;
+        }
         if target != crate::source::TargetModel::Codex {
             let body = if target == crate::source::TargetModel::MiniMax {
                 crate::source::stringify_responses_input_arguments(body)
             } else {
                 body
             };
-            return Ok(provider::convert(target, upstream_path, uri, body));
+            let response_mode = if target == crate::source::TargetModel::Custom {
+                response::resolve_mode(&upstream_path, method, headers, &body)
+            } else {
+                crate::source::ResponseMode::Passthrough
+            };
+            let mut routed = provider::convert(target, upstream_path, uri, body);
+            routed.response_mode = response_mode;
+            return Ok(routed);
         }
         return Ok(codex::convert(upstream_path, uri, method, headers, body));
     }
@@ -60,6 +73,9 @@ pub fn route_to_target(
         provider::validate_provider_prefix_in_body(&body)?;
         let target =
             provider::target_from_request_body(&body).unwrap_or(crate::source::TargetModel::Codex);
+        if target == crate::source::TargetModel::Codex {
+            provider::validate_codex_model_prefix(&body)?;
+        }
         if matches!(
             target,
             crate::source::TargetModel::Glm | crate::source::TargetModel::Compatible
@@ -88,12 +104,14 @@ pub fn route_to_target(
                 body,
             ));
         }
-        return Ok(provider::convert(
-            target,
-            "responses".to_string(),
-            uri,
-            body,
-        ));
+        let response_mode = if target == crate::source::TargetModel::Custom {
+            response::resolve_mode("responses", method, headers, &body)
+        } else {
+            crate::source::ResponseMode::Passthrough
+        };
+        let mut routed = provider::convert(target, "responses".to_string(), uri, body);
+        routed.response_mode = response_mode;
+        return Ok(routed);
     }
 
     if (upstream_path == "images/generations" || upstream_path == "videos/generations")
@@ -102,6 +120,10 @@ pub fn route_to_target(
         provider::validate_provider_prefix_in_body(&body)?;
         let target =
             provider::target_from_request_body(&body).unwrap_or(crate::source::TargetModel::Codex);
+        provider::validate_media_target(target)?;
+        if target == crate::source::TargetModel::Codex {
+            provider::validate_codex_model_prefix(&body)?;
+        }
         if target != crate::source::TargetModel::Codex {
             return Ok(provider::convert(target, upstream_path, uri, body));
         }
@@ -184,50 +206,6 @@ pub(crate) fn model_doc() {}
 #[allow(dead_code)]
 pub(crate) fn responses_create_doc() {}
 
-/// Fetches a previously created OpenAI-compatible response object by id.
-#[utoipa::path(
-    get,
-    path = "/v1/responses/{response_id}",
-    params(("response_id" = String, Path, description = "Response object id")),
-    security(("bearer_auth" = [])),
-    responses(
-        (
-            status = 200,
-            description = "OpenAI-compatible response object",
-            body = crate::source::openapi::ResponseSummary
-        ),
-        (
-            status = 401,
-            description = "Missing or invalid proxy API key",
-            body = crate::source::openapi::OpenAiErrorResponse
-        )
-    )
-)]
-#[allow(dead_code)]
-pub(crate) fn responses_get_doc() {}
-
-/// Deletes a previously created OpenAI-compatible response object by id.
-#[utoipa::path(
-    delete,
-    path = "/v1/responses/{response_id}",
-    params(("response_id" = String, Path, description = "Response object id")),
-    security(("bearer_auth" = [])),
-    responses(
-        (
-            status = 200,
-            description = "OpenAI-compatible response object",
-            body = crate::source::openapi::ResponseSummary
-        ),
-        (
-            status = 401,
-            description = "Missing or invalid proxy API key",
-            body = crate::source::openapi::OpenAiErrorResponse
-        )
-    )
-)]
-#[allow(dead_code)]
-pub(crate) fn responses_delete_doc() {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,6 +224,23 @@ mod tests {
 
         assert_eq!(routed.target, crate::source::TargetModel::UnifiedV1Models);
         assert_eq!(routed.upstream_path, "models");
+    }
+
+    #[test]
+    fn head_model_catalog_routes_to_the_same_unified_handler_as_get() {
+        for path in ["/v1/models", "/v1/models/grok-4.3"] {
+            let uri: Uri = path.parse().unwrap();
+            let routed =
+                route_to_target(path, &uri, &Method::HEAD, &HeaderMap::new(), Bytes::new())
+                    .unwrap();
+
+            assert_eq!(routed.target, crate::source::TargetModel::UnifiedV1Models);
+            assert_eq!(
+                routed.upstream_path,
+                path.strip_prefix("/v1/").unwrap(),
+                "{path}"
+            );
+        }
     }
 
     #[test]
@@ -553,11 +548,13 @@ mod tests {
     #[test]
     fn route_to_target_uses_custom_model_prefix_and_strips_it_for_lookup() {
         let uri: Uri = "/v1/responses".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("content-type", "application/json".parse().unwrap());
         let routed = route_to_target(
             "/v1/responses",
             &uri,
             &Method::POST,
-            &HeaderMap::new(),
+            &headers,
             Bytes::from_static(br#"{"model":"ctm:workhorse","input":"hi"}"#),
         )
         .unwrap();
@@ -566,6 +563,56 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&routed.upstream_body).unwrap();
         assert_eq!(body["model"], "workhorse");
         assert_eq!(body["input"], "hi");
+        assert_eq!(routed.response_mode, crate::source::ResponseMode::SseToJson);
+    }
+
+    #[test]
+    fn custom_responses_preserve_requested_streaming_and_chat_bridge_mode() {
+        let uri: Uri = "/v1/responses".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("content-type", "application/json".parse().unwrap());
+
+        let buffered = route_to_target(
+            "/v1/responses",
+            &uri,
+            &Method::POST,
+            &headers,
+            Bytes::from_static(br#"{"model":"ctm:workhorse","input":"hi","stream":false}"#),
+        )
+        .unwrap();
+        assert_eq!(buffered.upstream_path, "responses");
+        assert_eq!(
+            buffered.response_mode,
+            crate::source::ResponseMode::SseToJson
+        );
+
+        let streaming = route_to_target(
+            "/v1/responses",
+            &uri,
+            &Method::POST,
+            &headers,
+            Bytes::from_static(br#"{"model":"ctm:workhorse","input":"hi","stream":true}"#),
+        )
+        .unwrap();
+        assert_eq!(
+            streaming.response_mode,
+            crate::source::ResponseMode::Passthrough
+        );
+
+        let chat_uri: Uri = "/v1/chat/completions".parse().unwrap();
+        let chat = route_to_target(
+            "/v1/chat/completions",
+            &chat_uri,
+            &Method::POST,
+            &headers,
+            Bytes::from_static(
+                br#"{"model":"ctm:workhorse","messages":[{"role":"user","content":"hi"}]}"#,
+            ),
+        )
+        .unwrap();
+        assert_eq!(chat.target, crate::source::TargetModel::Custom);
+        assert_eq!(chat.upstream_path, "responses");
+        assert_eq!(chat.response_mode, crate::source::ResponseMode::SseToJson);
     }
 
     #[test]
@@ -590,6 +637,89 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(long.status, axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn ac_007_rejects_claude_model_ids_explicitly_forced_to_codex() {
+        let uri: Uri = "/v1/responses".parse().unwrap();
+        let error = route_to_target(
+            "/v1/responses",
+            &uri,
+            &Method::POST,
+            &HeaderMap::new(),
+            Bytes::from_static(br#"{"model":"cod:claude-sonnet-5","input":"hello"}"#),
+        )
+        .unwrap_err();
+
+        assert_eq!(error.status, axum::http::StatusCode::BAD_REQUEST);
+        assert!(error.message.contains("Codex-compatible model"));
+    }
+
+    #[test]
+    fn ac_007_rejects_compact_requests_for_providers_without_a_compact_adapter() {
+        let uri: Uri = "/v1/responses/compact".parse().unwrap();
+        for model in ["gem:gemini-2.5-pro", "min:MiniMax-M3", "ctm:workhorse"] {
+            let body = serde_json::json!({"model": model, "input": "hello"});
+            let error = route_to_target(
+                "/v1/responses/compact",
+                &uri,
+                &Method::POST,
+                &HeaderMap::new(),
+                Bytes::from(serde_json::to_vec(&body).unwrap()),
+            )
+            .unwrap_err();
+            assert_eq!(error.status, axum::http::StatusCode::BAD_REQUEST, "{model}");
+            assert!(error.message.contains("responses/compact"), "{model}");
+        }
+
+        let codex_uri: Uri = "/v1/responses/compact".parse().unwrap();
+        let codex = route_to_target(
+            "/v1/responses/compact",
+            &codex_uri,
+            &Method::POST,
+            &HeaderMap::new(),
+            Bytes::from_static(br#"{"model":"cod:gpt-5.4","input":"hello"}"#),
+        )
+        .unwrap();
+        assert_eq!(codex.target, crate::source::TargetModel::Codex);
+        assert_eq!(codex.upstream_path, "responses/compact");
+
+        let agw = route_to_target(
+            "/v1/responses/compact",
+            &codex_uri,
+            &Method::POST,
+            &HeaderMap::new(),
+            Bytes::from_static(br#"{"model":"agw:gemini-3-pro","input":"hello"}"#),
+        )
+        .unwrap();
+        assert_eq!(agw.target, crate::source::TargetModel::Antigravity);
+        assert_eq!(agw.upstream_path, "responses/compact");
+    }
+
+    #[test]
+    fn ac_007_rejects_media_requests_for_providers_without_media_adapters() {
+        for (path, model) in [
+            ("/v1/images/generations", "gem:gemini-2.5-pro"),
+            ("/v1/videos/generations", "agw:gemini-3-pro"),
+            ("/v1/images/generations", "ctm:workhorse"),
+        ] {
+            let uri: Uri = path.parse().unwrap();
+            let body = serde_json::json!({"model": model, "prompt": "a cup"});
+            let error = route_to_target(
+                path,
+                &uri,
+                &Method::POST,
+                &HeaderMap::new(),
+                Bytes::from(serde_json::to_vec(&body).unwrap()),
+            )
+            .unwrap_err();
+            assert_eq!(
+                error.status,
+                axum::http::StatusCode::BAD_REQUEST,
+                "{path} {model}"
+            );
+            assert!(error.message.contains("image or video"), "{path} {model}");
+        }
     }
 
     #[test]

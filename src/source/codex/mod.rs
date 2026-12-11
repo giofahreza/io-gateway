@@ -17,7 +17,7 @@ pub fn route_to_target(
     body: Bytes,
 ) -> Result<RoutedRequest, RouteError> {
     let upstream_path = route::resolve(path, method)?;
-    if upstream_path == "models" && *method == Method::GET {
+    if upstream_path == "models" && (*method == Method::GET || *method == Method::HEAD) {
         return Ok(RoutedRequest {
             target: TargetModel::CodexModels,
             upstream_path,
@@ -34,6 +34,12 @@ pub fn route_to_target(
         crate::source::v1::provider::validate_provider_prefix_in_body(&body)?;
         let target = crate::source::v1::provider::target_from_request_body(&body)
             .unwrap_or(TargetModel::Codex);
+        if upstream_path == "responses/compact" {
+            crate::source::v1::provider::validate_responses_compact_target(target)?;
+        }
+        if target == TargetModel::Codex {
+            crate::source::v1::provider::validate_codex_model_prefix(&body)?;
+        }
         if target != TargetModel::Codex {
             if matches!(
                 target,
@@ -521,6 +527,50 @@ mod tests {
     }
 
     #[test]
+    fn ac_007_rejects_claude_model_ids_explicitly_forced_to_codex() {
+        let uri: Uri = "/codex/responses".parse().unwrap();
+        let error = route_to_target(
+            "/codex/responses",
+            &uri,
+            &Method::POST,
+            &HeaderMap::new(),
+            Bytes::from_static(br#"{"model":"cod:claude-sonnet-5","input":"hello"}"#),
+        )
+        .unwrap_err();
+
+        assert_eq!(error.status, axum::http::StatusCode::BAD_REQUEST);
+        assert!(error.message.contains("Codex-compatible model"));
+    }
+
+    #[test]
+    fn ac_007_rejects_compact_requests_for_providers_without_a_compact_adapter() {
+        let uri: Uri = "/codex/responses/compact".parse().unwrap();
+        let error = route_to_target(
+            "/codex/responses/compact",
+            &uri,
+            &Method::POST,
+            &HeaderMap::new(),
+            Bytes::from_static(br#"{"model":"gem:gemini-2.5-pro","input":"hello"}"#),
+        )
+        .unwrap_err();
+
+        assert_eq!(error.status, axum::http::StatusCode::BAD_REQUEST);
+        assert!(error.message.contains("responses/compact"));
+
+        let codex_uri: Uri = "/codex/responses/compact".parse().unwrap();
+        let codex = route_to_target(
+            "/codex/responses/compact",
+            &codex_uri,
+            &Method::POST,
+            &HeaderMap::new(),
+            Bytes::from_static(br#"{"model":"cod:gpt-5.4","input":"hello"}"#),
+        )
+        .unwrap();
+        assert_eq!(codex.target, TargetModel::Codex);
+        assert_eq!(codex.upstream_path, "responses/compact");
+    }
+
+    #[test]
     fn codex_responses_converts_responses_tools_for_deepseek() {
         let uri: Uri = "/codex/responses".parse().unwrap();
         let routed = route_to_target(
@@ -550,6 +600,22 @@ mod tests {
             "/codex/models",
             &uri,
             &Method::GET,
+            &HeaderMap::new(),
+            Bytes::new(),
+        )
+        .unwrap();
+
+        assert_eq!(routed.target, TargetModel::CodexModels);
+        assert_eq!(routed.upstream_path, "models");
+    }
+
+    #[test]
+    fn codex_head_models_routes_to_codex_catalog_instead_of_raw_proxy() {
+        let uri: Uri = "/codex/models".parse().unwrap();
+        let routed = route_to_target(
+            "/codex/models",
+            &uri,
+            &Method::HEAD,
             &HeaderMap::new(),
             Bytes::new(),
         )

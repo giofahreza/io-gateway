@@ -302,7 +302,7 @@ not the process working directory.
 
 ### Model name overrides
 
-`model_name_overrides` rewrites exact model names in request bodies before provider routing. A global entry applies to all client APIs. An entry under `apis.v1`, `apis.claude`, or `apis.codex` applies only to that API and takes precedence over a global entry for the same name. The API scopes correspond to `/v1/*`, `/claude/*`, and `/codex/*`.
+`model_name_overrides` rewrites exact model names in request bodies before provider routing. A global entry applies to all client APIs. An entry under `apis.v1`, `apis.claude`, or `apis.codex` applies only to that API and takes precedence over a global entry for the same name. The API scopes correspond to `/v1/*`, `/claude/*`, and `/codex/*`; the Claude scope includes `/claude/responses`, which speaks the OpenAI Responses protocol.
 
 You can edit these mappings in the dashboard under **Settings → Model names**. Dashboard edits apply immediately to new requests and are stored in `model-name-overrides.json` under `auth_dir`; when that file exists, it takes precedence over `model_name_overrides` in `config.json`. Without a dashboard save, the gateway uses the config values. Direct edits to `config.json` require a restart.
 
@@ -310,7 +310,7 @@ You can edit these mappings in the dashboard under **Settings → Model names**.
 {
   "model_name_overrides": {
     "global": {
-      "claude-sonnet-5": "cod:gpt-6-luna"
+      "claude-sonnet-5": "cod:gpt-5.4"
     },
     "apis": {
       "v1": {},
@@ -324,6 +324,8 @@ You can edit these mappings in the dashboard under **Settings → Model names**.
 ```
 
 With this example, `claude-sonnet-5` routes to Codex by default, while requests through `/claude/*` keep using the Claude provider. Mapping names are case-sensitive and are applied once. Replacement values use the normal model routing rules: use a provider prefix such as `cod:` to force a provider, or omit it to let the gateway infer the provider from the replacement name. Empty replacements and unsupported prefixes make the configuration invalid.
+
+To send Claude Messages traffic to Codex, set the exact client model under `apis.claude` to `cod:<Codex-supported-model-id>`. The gateway removes `cod:` before sending the model ID upstream; it does not translate Claude model names automatically. Use a model ID exposed by the configured Codex upstream.
 
 ### Codex reset-credit App Server
 
@@ -586,6 +588,8 @@ All client requests use `Authorization: Bearer <IO_GATEWAY_KEY>`.
 | `GET /codex/models` | Codex-path model catalog |
 | `POST /codex/responses` | Codex-path Responses API |
 
+Bare OpenAI-compatible paths such as `/responses`, `/chat/completions`, and `/models` remain available for backward compatibility. They use the same V1 routing and `apis.v1` model-name override scope as the corresponding `/v1/*` routes.
+
 Model pickers can request `GET /codex/models?view=discovery` for a compact
 `{"models":[...]}` response containing only `id` (when present), `slug`,
 `display_name`, and `visibility`. It projects the same caller-scoped catalog,
@@ -758,6 +762,7 @@ curl -sS http://127.0.0.1:8319/custom-models/delete \
 - To rename an alias, send `original_alias` (or `previous_alias`) alongside the new alias; the old alias is deleted after the new one is saved.
 - An enabled custom-model alias appears in `GET /v1/models` and `GET /codex/models` only when at least one of its concrete targets is visible to the caller's provider/account scope.
 - Targets cannot point at another `ctm:` alias (no recursive routing).
+- A target such as `cod:claude-sonnet-5` is rejected. Choose a Codex-supported model ID; the gateway does not translate Claude model names for Codex.
 
 ---
 
@@ -1250,7 +1255,7 @@ The `cop:` prefix is required so Copilot GPT model names do not collide with the
 Routing:
 
 - `POST /v1/responses` → Copilot `/responses`.
-- `POST /claude/messages` → Copilot Responses bridge (translates Claude Messages → Copilot Responses).
+- `POST /claude/messages` → Copilot Responses or Chat Completions bridge. Responses are converted back to Anthropic JSON; requested SSE is synthesized after the upstream response completes.
 
 ```bash
 curl http://127.0.0.1:8319/v1/responses \

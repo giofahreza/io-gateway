@@ -982,16 +982,20 @@ fn apply_model_name_override(
 #[cfg(test)]
 mod model_name_override_tests {
     use super::{
-        apply_model_name_override, validate_model_name_overrides, ApiModelNameOverrides,
+        apply_model_name_override, detect_source_api, model_override_source_api,
+        source_error_response, validate_model_name_overrides, ApiModelNameOverrides,
         ModelNameOverrides, SourceApi,
     };
-    use axum::http::{HeaderMap, Method, Uri};
+    use axum::{
+        body::to_bytes,
+        http::{HeaderMap, Method, StatusCode, Uri},
+    };
     use bytes::Bytes;
     use std::collections::HashMap;
 
     fn overrides() -> ModelNameOverrides {
         ModelNameOverrides {
-            global: HashMap::from([("claude-sonnet-5".to_string(), "cod:gpt-6-luna".to_string())]),
+            global: HashMap::from([("claude-sonnet-5".to_string(), "cod:gpt-5.4".to_string())]),
             apis: ApiModelNameOverrides {
                 claude: HashMap::from([(
                     "claude-sonnet-5".to_string(),
@@ -1016,7 +1020,7 @@ mod model_name_override_tests {
             &overrides(),
             SourceApi::V1,
         );
-        assert_eq!(model_from(rewritten.clone()), "cod:gpt-6-luna");
+        assert_eq!(model_from(rewritten.clone()), "cod:gpt-5.4");
 
         let uri: Uri = "/v1/responses".parse().unwrap();
         let routed = crate::source::route_request(
@@ -1028,7 +1032,7 @@ mod model_name_override_tests {
         )
         .unwrap();
         assert_eq!(routed.target, crate::source::TargetModel::Codex);
-        assert_eq!(model_from(routed.upstream_body), "gpt-6-luna");
+        assert_eq!(model_from(routed.upstream_body), "gpt-5.4");
 
         let rewritten = apply_model_name_override(
             Bytes::from_static(br#"{"model":"claude-sonnet-5","input":"hello"}"#),
@@ -1045,7 +1049,7 @@ mod model_name_override_tests {
         )
         .unwrap();
         assert_eq!(routed.target, crate::source::TargetModel::Codex);
-        assert_eq!(model_from(routed.upstream_body), "gpt-6-luna");
+        assert_eq!(model_from(routed.upstream_body), "gpt-5.4");
     }
 
     #[test]
@@ -1073,6 +1077,88 @@ mod model_name_override_tests {
     }
 
     #[test]
+    fn ac_001_claude_alias_routes_configured_codex_model() {
+        let overrides = ModelNameOverrides {
+            apis: ApiModelNameOverrides {
+                claude: HashMap::from([("claude-sonnet-5".to_string(), "cod:gpt-5.4".to_string())]),
+                ..ApiModelNameOverrides::default()
+            },
+            ..ModelNameOverrides::default()
+        };
+        let body = Bytes::from_static(
+            br#"{"model":"claude-sonnet-5","stream":true,"messages":[{"role":"user","content":"hello"}]}"#,
+        );
+        let rewritten = apply_model_name_override(body, &overrides, SourceApi::Claude);
+        let uri: Uri = "/claude/v1/messages".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("content-type", "application/json".parse().unwrap());
+        let routed = crate::source::route_request(
+            "/claude/v1/messages",
+            &uri,
+            &Method::POST,
+            &headers,
+            rewritten,
+        )
+        .unwrap();
+
+        assert_eq!(routed.target, crate::source::TargetModel::Codex);
+        assert_eq!(routed.upstream_path, "responses");
+        assert_eq!(
+            routed.response_mode,
+            crate::source::ResponseMode::ClaudeMessagesSse
+        );
+        let upstream: serde_json::Value = serde_json::from_slice(&routed.upstream_body).unwrap();
+        assert_eq!(upstream["model"], "gpt-5.4");
+        assert_eq!(upstream["input"][0]["content"][0]["text"], "hello");
+        assert!(upstream.get("messages").is_none());
+    }
+
+    #[tokio::test]
+    async fn claude_responses_uses_openai_errors_and_claude_override_scope() {
+        let path = "/claude/responses";
+        let source_api = detect_source_api(path);
+        assert_eq!(source_api, SourceApi::V1);
+        let override_api = model_override_source_api(path, source_api);
+        assert_eq!(override_api, SourceApi::Claude);
+
+        let overrides = ModelNameOverrides {
+            apis: ApiModelNameOverrides {
+                claude: HashMap::from([("claude-sonnet-5".to_string(), "cod:gpt-5.4".to_string())]),
+                ..ApiModelNameOverrides::default()
+            },
+            ..ModelNameOverrides::default()
+        };
+        let body = apply_model_name_override(
+            Bytes::from_static(br#"{"model":"claude-sonnet-5","input":"hello"}"#),
+            &overrides,
+            override_api,
+        );
+        let uri: Uri = "/claude/responses".parse().unwrap();
+        let routed =
+            crate::source::route_request(path, &uri, &Method::POST, &HeaderMap::new(), body)
+                .unwrap();
+        assert_eq!(routed.target, crate::source::TargetModel::Codex);
+        assert_eq!(routed.upstream_path, "responses");
+        let upstream: serde_json::Value = serde_json::from_slice(&routed.upstream_body).unwrap();
+        assert_eq!(upstream["model"], "gpt-5.4");
+
+        let response = source_error_response(
+            source_api,
+            StatusCode::BAD_REQUEST,
+            "invalid response request",
+            "invalid_request_error",
+            None,
+            "invalid_request_error",
+        );
+        let error: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(error["error"]["message"], "invalid response request");
+        assert_eq!(error["error"]["type"], "invalid_request_error");
+        assert!(error.get("request_id").is_none());
+    }
+
+    #[test]
     fn no_match_or_non_json_body_is_left_unchanged() {
         let body = Bytes::from_static(br#"{"model":"other-model"}"#);
         assert_eq!(
@@ -1094,7 +1180,7 @@ mod model_name_override_tests {
     #[test]
     fn config_deserializes_global_and_api_scopes() {
         let parsed: ModelNameOverrides = serde_json::from_value(serde_json::json!({
-            "global": { "claude-sonnet-5": "cod:gpt-6-luna" },
+            "global": { "claude-sonnet-5": "cod:gpt-5.4" },
             "apis": {
                 "v1": {},
                 "claude": { "claude-sonnet-5": "cld:claude-sonnet-5" },
@@ -1102,7 +1188,7 @@ mod model_name_override_tests {
             }
         }))
         .unwrap();
-        assert_eq!(parsed.global["claude-sonnet-5"], "cod:gpt-6-luna");
+        assert_eq!(parsed.global["claude-sonnet-5"], "cod:gpt-5.4");
         assert_eq!(parsed.apis.claude["claude-sonnet-5"], "cld:claude-sonnet-5");
         assert!(
             serde_json::from_value::<ModelNameOverrides>(serde_json::json!({
@@ -1121,7 +1207,7 @@ mod model_name_override_tests {
         assert!(validate_model_name_overrides(&empty).is_err());
 
         let unsupported = ModelNameOverrides {
-            global: HashMap::from([("some-model".to_string(), "openai:gpt-6-luna".to_string())]),
+            global: HashMap::from([("some-model".to_string(), "openai:gpt-5.4".to_string())]),
             ..ModelNameOverrides::default()
         };
         assert!(validate_model_name_overrides(&unsupported).is_err());
@@ -6551,7 +6637,7 @@ async fn dashboard() -> impl IntoResponse {
           row.className = 'model-override-row';
           [
             ['requested_model', 'Client model name', 'claude-sonnet-5'],
-            ['replacement', 'Routed model name', 'cod:gpt-6-luna']
+            ['replacement', 'Routed model name', 'cod:gpt-5.4']
           ].forEach(function(field) {
             var label = document.createElement('label');
             label.textContent = field[1];
@@ -11676,14 +11762,14 @@ async fn dashboard() -> impl IntoResponse {
         <div id="settingsModelNamesPanel" class="settings-panel" role="tabpanel" data-settings-panel="model-names" hidden>
           <div class="settings-block">
             <div class="settings-block-title"><span>Model name overrides</span></div>
-            <p class="model-override-example">Rewrite an exact client model name before provider routing. For example, <code>claude-sonnet-5</code> → <code>cod:gpt-6-luna</code>. API-specific mappings take precedence over a global mapping. Changes apply immediately to new requests.</p>
+            <p class="model-override-example">Rewrite an exact client model name before provider routing. For example, <code>claude-sonnet-5</code> → <code>cod:gpt-5.4</code>. API-specific mappings take precedence over a global mapping. Claude scope includes Anthropic Messages and the OpenAI Responses endpoint at <code>/claude/responses</code>. Changes apply immediately to new requests.</p>
             <div class="model-override-toolbar">
               <div class="custom-model-form-row">
                 <label for="modelOverrideScope">Apply to</label>
                 <select id="modelOverrideScope">
                   <option value="global">Global · all APIs</option>
                   <option value="v1">OpenAI-compatible · /v1</option>
-                  <option value="claude">Anthropic Messages · /claude</option>
+                  <option value="claude">Claude endpoints · /claude</option>
                   <option value="codex">Codex · /codex</option>
                 </select>
               </div>
@@ -18752,6 +18838,7 @@ async fn proxy(
 ) -> impl IntoResponse {
     let raw_path = uri.path().to_string();
     let source_api = detect_source_api(&raw_path);
+    let model_override_api = model_override_source_api(&raw_path, source_api);
 
     let Some(authenticated) = authenticate_api_key(&state, &headers) else {
         return api_key_authentication_error_response(source_api);
@@ -18823,7 +18910,7 @@ async fn proxy(
     }
 
     let overrides = state.model_name_overrides.lock().unwrap().clone();
-    let body_bytes = apply_model_name_override(body_bytes, &overrides, source_api);
+    let body_bytes = apply_model_name_override(body_bytes, &overrides, model_override_api);
     let routed = match route_request(&raw_path, &uri, &method, &headers, body_bytes) {
         Ok(r) => r,
         Err(e) => {
@@ -19152,7 +19239,8 @@ async fn proxy_routed(
                 // building that catalog, not only the raw Codex fetcher.
                 None,
             );
-            return codex_models_response(state, headers, &uri, &authenticated.access).await;
+            let response = codex_models_response(state, headers, &uri, &authenticated.access).await;
+            return apply_head_response_semantics(response, &method);
         }
         TargetModel::UnifiedV1Models => {
             // See the matching Codex catalog branch above. A model catalog
@@ -19163,7 +19251,7 @@ async fn proxy_routed(
                 api_key_policy_store::ApiKeyPolicyDecision::Cancelled,
                 None,
             );
-            return unified_v1_models_response(
+            let response = unified_v1_models_response(
                 state,
                 headers,
                 source_api,
@@ -19171,6 +19259,7 @@ async fn proxy_routed(
                 &authenticated.access,
             )
             .await;
+            return apply_head_response_semantics(response, &method);
         }
         TargetModel::Custom => {
             return custom_model_response(
@@ -19915,11 +20004,9 @@ async fn proxy_routed(
     (status, out_headers, body).into_response()
 }
 
-/// The public API routes that can carry model-visible input are POST-only.
-/// In particular, `/v1/responses/{id}` GET/DELETE and `/v1/videos/{id}` GET
-/// are non-generation operations even if a client sends a stray JSON body.
-/// Keeping this deliberately method-based also makes future status/delete
-/// routes bodyless for API-key caps and budgets by default.
+/// Generation APIs are POST-only. Status/read operations and unsupported
+/// response retrieval/deletion paths are not model input even if a client
+/// sends a stray JSON body.
 fn routed_request_carries_model_input(method: &Method) -> bool {
     *method == Method::POST
 }
@@ -20620,6 +20707,58 @@ fn custom_model_error_response(
         openai_code,
         anthropic_error_type_for_status(status),
     )
+}
+
+fn apply_head_response_semantics(response: Response, method: &Method) -> Response {
+    if *method != Method::HEAD {
+        return response;
+    }
+    let (parts, _body) = response.into_parts();
+    Response::from_parts(parts, Body::empty())
+}
+
+#[cfg(test)]
+mod head_response_tests {
+    use super::apply_head_response_semantics;
+    use axum::{body::to_bytes, http::Method, response::IntoResponse};
+    use bytes::Bytes;
+
+    #[tokio::test]
+    async fn head_keeps_get_status_and_headers_but_omits_response_body() {
+        let response = (
+            axum::http::StatusCode::OK,
+            [("Content-Type", "application/json")],
+            Bytes::from_static(b"{\"data\":[]}"),
+        )
+            .into_response();
+        let response = apply_head_response_semantics(response, &Method::HEAD);
+
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        assert_eq!(
+            response.headers().get("content-type").unwrap(),
+            "application/json"
+        );
+        assert!(to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn get_keeps_response_body() {
+        let response = (
+            axum::http::StatusCode::OK,
+            [("Content-Type", "application/json")],
+            Bytes::from_static(b"{\"data\":[]}"),
+        )
+            .into_response();
+        let response = apply_head_response_semantics(response, &Method::GET);
+
+        assert_eq!(
+            to_bytes(response.into_body(), usize::MAX).await.unwrap(),
+            Bytes::from_static(b"{\"data\":[]}")
+        );
+    }
 }
 
 async fn custom_model_response(
@@ -30427,11 +30566,31 @@ fn detect_source_api(raw_path: &str) -> SourceApi {
     let trimmed = raw_path.trim_start_matches('/');
     if trimmed == "codex" || trimmed.starts_with("codex/") {
         SourceApi::Codex
+    } else if is_claude_responses_path(raw_path) {
+        // This route is mounted under the Claude prefix, but it speaks the
+        // OpenAI Responses protocol. Keep error and policy responses in that
+        // protocol while preserving Claude-scoped model overrides separately.
+        SourceApi::V1
     } else if trimmed == "claude" || trimmed.starts_with("claude/") {
         SourceApi::Claude
     } else {
         SourceApi::V1
     }
+}
+
+fn model_override_source_api(raw_path: &str, source_api: SourceApi) -> SourceApi {
+    if is_claude_responses_path(raw_path) {
+        SourceApi::Claude
+    } else {
+        source_api
+    }
+}
+
+fn is_claude_responses_path(raw_path: &str) -> bool {
+    raw_path
+        .trim_start_matches('/')
+        .trim_end_matches('/')
+        .eq("claude/responses")
 }
 
 fn is_v1_models_list_path(raw_path: &str) -> bool {

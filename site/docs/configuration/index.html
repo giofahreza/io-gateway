@@ -200,10 +200,10 @@
         <tr><td><code>history_retention_days</code></td><td>How long usage history remains available for charts and summaries.</td></tr>
       </tbody></table></div>
       <h2>Model name overrides</h2>
-      <p>Global mappings apply to every client API. A mapping under <code>apis.v1</code>, <code>apis.claude</code>, or <code>apis.codex</code> takes precedence for that API. These scopes correspond to <code>/v1/*</code>, <code>/claude/*</code>, and <code>/codex/*</code>. Names match exactly and are case-sensitive. Restart the gateway after changing this configuration.</p>
+      <p>Global mappings apply to every client API. A mapping under <code>apis.v1</code>, <code>apis.claude</code>, or <code>apis.codex</code> takes precedence for that API. These scopes correspond to <code>/v1/*</code>, <code>/claude/*</code>, and <code>/codex/*</code>. The Claude scope includes <code>/claude/responses</code>, which speaks the OpenAI Responses protocol. Names match exactly and are case-sensitive. Restart the gateway after changing this configuration.</p>
       <pre><code>{
   "model_name_overrides": {
-    "global": { "claude-sonnet-5": "cod:gpt-6-luna" },
+    "global": { "claude-sonnet-5": "cod:gpt-5.4" },
     "apis": {
       "v1": {},
       "claude": { "claude-sonnet-5": "cld:claude-sonnet-5" },

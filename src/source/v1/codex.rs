@@ -63,7 +63,7 @@ fn normalize_models_query(query: &str) -> String {
     parts.join("&")
 }
 
-fn convert_openai_compat_body_to_codex(headers: &HeaderMap, body: Bytes) -> Bytes {
+pub(crate) fn convert_openai_compat_body_to_codex(headers: &HeaderMap, body: Bytes) -> Bytes {
     if let Some(ct) = headers.get("content-type").and_then(|v| v.to_str().ok()) {
         if !ct.to_ascii_lowercase().contains("application/json") {
             return body;

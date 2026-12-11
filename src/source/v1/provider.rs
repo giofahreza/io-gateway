@@ -26,6 +26,60 @@ pub fn validate_provider_prefix_in_body(body: &Bytes) -> Result<(), RouteError> 
     Ok(())
 }
 
+pub fn has_claude_model_for_codex_prefix(body: &Bytes) -> bool {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return false;
+    };
+    let Some(model) = value.get("model").and_then(serde_json::Value::as_str) else {
+        return false;
+    };
+    is_claude_model_for_codex_prefix(model)
+}
+
+pub fn is_claude_model_for_codex_prefix(model: &str) -> bool {
+    let Some((prefix, model_id)) = model.split_once(':') else {
+        return false;
+    };
+    prefix.eq_ignore_ascii_case("cod")
+        && model_id
+            .trim_start()
+            .to_ascii_lowercase()
+            .starts_with("claude")
+}
+
+pub fn validate_codex_model_prefix(body: &Bytes) -> Result<(), RouteError> {
+    if has_claude_model_for_codex_prefix(body) {
+        return Err(RouteError {
+            status: StatusCode::BAD_REQUEST,
+            message: "Claude model IDs cannot be sent to Codex unchanged; map the model name to a Codex-compatible model",
+        });
+    }
+    Ok(())
+}
+
+pub fn validate_responses_compact_target(target: TargetModel) -> Result<(), RouteError> {
+    if matches!(target, TargetModel::Codex | TargetModel::Antigravity) {
+        return Ok(());
+    }
+    Err(RouteError {
+        status: StatusCode::BAD_REQUEST,
+        message: "provider does not support the responses/compact route",
+    })
+}
+
+pub fn validate_media_target(target: TargetModel) -> Result<(), RouteError> {
+    if matches!(
+        target,
+        TargetModel::Codex | TargetModel::Grok | TargetModel::MiniMax
+    ) {
+        return Ok(());
+    }
+    Err(RouteError {
+        status: StatusCode::BAD_REQUEST,
+        message: "provider does not support image or video generation",
+    })
+}
+
 pub fn target_from_model(model: &str) -> TargetModel {
     if let Some((target, _model)) = parse_provider_prefixed_model(model) {
         return target;

@@ -199,6 +199,7 @@
         <li><strong>Weighted load balancing</strong> Give preferred targets more traffic while keeping backups available.</li>
         <li><strong>Fallback chains</strong> Try another target when a provider fails, cools down, or runs out of quota.</li>
       </ul>
+      <p>Use a model ID supported by each target provider. A target such as <code>cod:claude-sonnet-5</code> is rejected because the gateway does not translate Claude model names for Codex.</p>
       <h2>Example</h2>
       <pre><code>{
   "model": "ctm:research",

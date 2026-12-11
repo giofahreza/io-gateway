@@ -155,6 +155,12 @@ fn validate_target(target: &CustomModelTarget) -> Result<(), String> {
         return Err("target model is required".to_string());
     }
     let normalized_model = normalize_target_model_id(model);
+    if crate::source::v1::provider::is_claude_model_for_codex_prefix(&normalized_model) {
+        return Err(
+            "Claude model IDs cannot be sent to Codex unchanged; choose a Codex-compatible target model"
+                .to_string(),
+        );
+    }
     if normalized_model.starts_with("ctm:") {
         return Err("custom models cannot target another custom model".to_string());
     }
@@ -557,6 +563,11 @@ mod tests {
 
         let unsupported = custom_model("alias", vec![vec!["openai:gpt-4"]]);
         assert!(validate_model(&unsupported).is_err());
+
+        let claude_on_codex = custom_model("alias", vec![vec!["cod:claude-sonnet-5"]]);
+        assert!(validate_model(&claude_on_codex)
+            .unwrap_err()
+            .contains("Codex-compatible target model"));
     }
 
     #[test]
