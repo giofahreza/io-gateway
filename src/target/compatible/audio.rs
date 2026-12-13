@@ -322,7 +322,7 @@ async fn websocket_bridge(
                         if let UpstreamMessage::Text(text) = &message {
                             if let Ok(value) = serde_json::from_str::<Value>(text.as_ref()) {
                                 if let Some(sanitized) = sanitized_realtime_error_frame(&value) {
-                                    guard.fail("Qwen realtime request failed");
+                                    guard.fail("Qwen Model Studio realtime request failed");
                                     provider_error = true;
                                     message = UpstreamMessage::Text(sanitized.into());
                                 } else if let Some(current) = value.pointer("/response/usage").or_else(|| value.get("usage")) {
@@ -396,7 +396,7 @@ fn sanitized_realtime_error_frame(value: &Value) -> Option<String> {
     Some(
         json!({
             "type":event_type,
-            "error":{"message":"Qwen realtime request failed"}
+            "error":{"message":"Qwen Model Studio realtime request failed"}
         })
         .to_string(),
     )
@@ -428,7 +428,7 @@ fn to_axum_message(message: tokio_tungstenite::tungstenite::Message) -> Option<A
             // Close reasons are provider-controlled text just like error
             // payloads. Do not expose a credential, signed URL, or other
             // provider detail to the gateway client.
-            reason: "Qwen realtime session closed".into(),
+            reason: "Qwen Model Studio realtime session closed".into(),
         }))),
         Message::Frame(_) => None,
     }
@@ -1454,7 +1454,7 @@ fn transcript_sse_response(
                     Err(()) => {
                         guard.fail("Qwen transcription stream returned an error");
                         stream_error = true;
-                        yield Ok::<Bytes, io::Error>(sse_message("error", &json!({"type":"error","error":{"message":"Qwen transcription failed"}})));
+                        yield Ok::<Bytes, io::Error>(sse_message("error", &json!({"type":"error","error":{"message":"Qwen Model Studio transcription failed"}})));
                         break;
                     }
                 }
@@ -1468,7 +1468,7 @@ fn transcript_sse_response(
                 Err(()) => {
                     guard.fail("Qwen transcription stream returned an error");
                     stream_error = true;
-                    yield Ok::<Bytes, io::Error>(sse_message("error", &json!({"type":"error","error":{"message":"Qwen transcription failed"}})));
+                    yield Ok::<Bytes, io::Error>(sse_message("error", &json!({"type":"error","error":{"message":"Qwen Model Studio transcription failed"}})));
                 }
             }
         }
@@ -2259,7 +2259,7 @@ fn speech_sse_response(
                     Err(()) => {
                         guard.fail("Qwen speech stream returned an error");
                         failed = true;
-                        yield Ok::<Bytes, io::Error>(sse_message("error", &json!({"type":"error","error":{"message":"Qwen speech generation failed"}})));
+                        yield Ok::<Bytes, io::Error>(sse_message("error", &json!({"type":"error","error":{"message":"Qwen Model Studio speech generation failed"}})));
                         break;
                     }
                 };
@@ -2291,7 +2291,7 @@ fn speech_sse_response(
                     Err(()) => {
                         guard.fail("Qwen speech stream returned an error");
                         failed = true;
-                        yield Ok::<Bytes, io::Error>(sse_message("error", &json!({"type":"error","error":{"message":"Qwen speech generation failed"}})));
+                        yield Ok::<Bytes, io::Error>(sse_message("error", &json!({"type":"error","error":{"message":"Qwen Model Studio speech generation failed"}})));
                         break;
                     }
                 };
@@ -2317,7 +2317,7 @@ fn speech_sse_response(
             guard.fail("Qwen speech stream returned no audio");
             failed = true;
             if stream_format == "sse" {
-                yield Ok::<Bytes, io::Error>(sse_message("error", &json!({"type":"error","error":{"message":"Qwen speech generation failed"}})));
+                yield Ok::<Bytes, io::Error>(sse_message("error", &json!({"type":"error","error":{"message":"Qwen Model Studio speech generation failed"}})));
             } else {
                 yield Err::<Bytes, io::Error>(io::Error::other("speech stream returned no audio"));
             }
@@ -2448,7 +2448,7 @@ mod tests {
             ))),
             Some(AxumMessage::Close(Some(frame)))
                 if frame.code == 4000
-                    && frame.reason == "Qwen realtime session closed"
+                    && frame.reason == "Qwen Model Studio realtime session closed"
         ));
     }
 
