@@ -583,9 +583,9 @@ All client requests use `Authorization: Bearer <IO_GATEWAY_KEY>`.
 | `GET /v1/models` | Unified model catalog filtered to the caller's permitted provider/account routes |
 | `POST /v1/responses` | OpenAI Responses API (primary endpoint) |
 | `POST /v1/chat/completions` | OpenAI Chat Completions API |
-| `POST /v1/audio/transcriptions` | Qwen Model Studio ASR through an explicitly configured `cmp:` account |
-| `POST /v1/audio/speech` | Qwen Model Studio TTS through an explicitly configured `cmp:` account |
-| `GET /v1/realtime` | Authenticated Qwen Model Studio WebSocket through an explicitly configured `cmp:` account |
+| `POST /v1/audio/transcriptions` | Qwen Token Plan or Model Studio ASR through an explicitly configured `cmp:` account |
+| `POST /v1/audio/speech` | Qwen Token Plan or Model Studio TTS through an explicitly configured `cmp:` account |
+| `GET /v1/realtime` | Authenticated Qwen Token Plan or Model Studio WebSocket through an explicitly configured `cmp:` account |
 | `POST /v1/images/generations` | Provider-specific image generation where an adapter exists |
 | `POST /v1/videos/generations` | Provider-specific video generation where an adapter exists |
 | `GET /v1/videos/{task_id}` | Provider-specific task polling where an adapter exists |
@@ -596,7 +596,7 @@ All client requests use `Authorization: Bearer <IO_GATEWAY_KEY>`.
 
 Bare OpenAI-compatible paths such as `/responses`, `/chat/completions`, and `/models` remain available for backward compatibility. They use the same V1 routing and `apis.v1` model-name override scope as the corresponding `/v1/*` routes.
 
-Qwen Model Studio audio, image, and video support is limited to exact model families and is described by the `endpoint_support` metadata on Compatible model entries. Model catalog presence is not a guarantee that every route is supported. See [Qwen Model Studio Audio](qwen-model-studio-audio.md) and [Qwen Model Studio Images and Video](qwen-model-studio-media.md) for account setup, conversions, accounting, and URL behavior. The OpenAI Videos API paths `POST /v1/videos` and `GET /v1/videos/{id}/content` are absent because OpenAI documents that API as shut down on September 24, 2026 with no one-to-one replacement; gateway `/v1/videos/generations` and task polling remain provider-specific routes.
+Qwen Token Plan and Model Studio audio, image, and video support is limited to exact model families and is described by the `endpoint_support` metadata on Compatible model entries. Model catalog presence is not a guarantee that every route is supported. See [Qwen Audio](qwen-model-studio-audio.md) and [Qwen Images and Video](qwen-model-studio-media.md) for account setup, conversions, accounting, and URL behavior. The OpenAI Videos API paths `POST /v1/videos` and `GET /v1/videos/{id}/content` are absent because OpenAI documents that API as shut down on September 24, 2026 with no one-to-one replacement; gateway `/v1/videos/generations` and task polling remain provider-specific routes.
 
 Model pickers can request `GET /codex/models?view=discovery` for a compact
 `{"models":[...]}` response containing only `id` (when present), `slug`,

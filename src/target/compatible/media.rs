@@ -19,8 +19,8 @@ const VIDEO_RESOURCE: &str = "aigc/video-generation/video-synthesis";
 const VIDEO_TASK_BINDING_TTL: i64 = 7 * 24 * 60 * 60;
 const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 
-/// Keeps a submitted Wan task tied to the workspace that created it. Task IDs
-/// are workspace-scoped, so a later poll must use the same credentials.
+/// Keeps a submitted Wan task tied to the account that created it, so polling
+/// uses the same credentials and provider origin.
 #[derive(Clone)]
 pub(crate) struct VideoTaskBinding {
     pub account_key: String,
@@ -68,7 +68,7 @@ pub async fn image_generations(
         return error(
             &state,
             StatusCode::SERVICE_UNAVAILABLE,
-            "No enabled Qwen Model Studio Compatible account offers this image model",
+            "No enabled Qwen media account offers this image model",
         );
     }
 
@@ -117,7 +117,7 @@ pub async fn image_generations(
         let response = match upstream {
             Ok(response) => response,
             Err(_) => {
-                let message = "Qwen Model Studio image connection failed";
+                let message = "Qwen image connection failed";
                 usage.fail(message);
                 last_error = Some((StatusCode::BAD_GATEWAY, message.to_string()));
                 if index + 1 < accounts.len() {
@@ -139,13 +139,13 @@ pub async fn image_generations(
         let value = match response.json::<Value>().await {
             Ok(value) => value,
             Err(_) => {
-                let message = "Qwen Model Studio returned invalid image JSON";
+                let message = "Qwen returned invalid image JSON";
                 usage.fail(message);
                 return error(&state, StatusCode::BAD_GATEWAY, message);
             }
         };
         if provider_error_envelope(&value) {
-            let message = "Qwen Model Studio image request returned an error";
+            let message = "Qwen image request returned an error";
             usage.fail(message);
             return error(&state, StatusCode::BAD_GATEWAY, message);
         }
@@ -187,7 +187,7 @@ pub async fn image_generations(
     }
     let (status, message) = last_error.unwrap_or((
         StatusCode::BAD_GATEWAY,
-        "Qwen Model Studio image request failed".to_string(),
+        "Qwen image request failed".to_string(),
     ));
     error(&state, status, message)
 }
@@ -221,7 +221,7 @@ pub async fn video_generations(
         return error(
             &state,
             StatusCode::SERVICE_UNAVAILABLE,
-            "No enabled Qwen Model Studio Compatible account offers this video model",
+            "No enabled Qwen media account offers this video model",
         );
     }
     let request_prompt = crate::prompt_metrics_from_request_value(&raw);
@@ -268,7 +268,7 @@ pub async fn video_generations(
         let response = match upstream {
             Ok(response) => response,
             Err(_) => {
-                let message = "Qwen Model Studio video connection failed";
+                let message = "Qwen video connection failed";
                 usage.fail(message);
                 last_error = Some((StatusCode::BAD_GATEWAY, message.to_string()));
                 if index + 1 < accounts.len() {
@@ -290,13 +290,13 @@ pub async fn video_generations(
         let value = match response.json::<Value>().await {
             Ok(value) => value,
             Err(_) => {
-                let message = "Qwen Model Studio returned invalid video JSON";
+                let message = "Qwen returned invalid video JSON";
                 usage.fail(message);
                 return error(&state, StatusCode::BAD_GATEWAY, message);
             }
         };
         if provider_error_envelope(&value) {
-            let message = "Qwen Model Studio video request returned an error";
+            let message = "Qwen video request returned an error";
             usage.fail(message);
             return error(&state, StatusCode::BAD_GATEWAY, message);
         }
@@ -305,7 +305,7 @@ pub async fn video_generations(
             .and_then(Value::as_str)
             .filter(|value| is_safe_task_id(value))
         else {
-            let message = "Qwen Model Studio video response did not include a valid task ID";
+            let message = "Qwen video response did not include a valid task ID";
             usage.fail(message);
             return error(&state, StatusCode::BAD_GATEWAY, message);
         };
@@ -320,7 +320,7 @@ pub async fn video_generations(
                 "status":"queued",
                 "provider_status":value.pointer("/output/task_status").and_then(Value::as_str).unwrap_or("PENDING"),
                 "model":model,
-                "provider":"qwen_model_studio",
+                "provider":qwen_account_provider_name(account.service),
                 "task_id":task_id,
                 "status_url":format!("/v1/videos/{task_id}?provider=cmp"),
                 "created_at":created_at,
@@ -331,7 +331,7 @@ pub async fn video_generations(
     }
     let (status, message) = last_error.unwrap_or((
         StatusCode::BAD_GATEWAY,
-        "Qwen Model Studio video request failed".to_string(),
+        "Qwen video request failed".to_string(),
     ));
     error(&state, status, message)
 }
@@ -374,18 +374,8 @@ pub async fn video_status(
     let mut last_not_found = false;
     for (account, reserved) in accounts {
         let _reservation = AccountReservationGuard::new(&state, &account, reserved);
-        let Some(base) = account.base_url.as_deref() else {
+        let Some(base) = account.qwen_media_origin() else {
             continue;
-        };
-        let base = match Service::model_studio_base_url(base) {
-            Ok(base) => base,
-            Err(_) => {
-                return error(
-                    &state,
-                    StatusCode::BAD_REQUEST,
-                    "Qwen Model Studio workspace URL is invalid",
-                )
-            }
         };
         let url = format!("{base}/api/v1/tasks/{task_id}");
         let response = match state
@@ -402,7 +392,7 @@ pub async fn video_status(
                 return error(
                     &state,
                     StatusCode::BAD_GATEWAY,
-                    "Qwen Model Studio video status request failed",
+                    "Qwen video status request failed",
                 )
             }
         };
@@ -429,7 +419,7 @@ pub async fn video_status(
                 return error(
                     &state,
                     StatusCode::BAD_GATEWAY,
-                    "Qwen Model Studio returned invalid video status JSON",
+                    "Qwen returned invalid video status JSON",
                 )
             }
         };
@@ -437,7 +427,7 @@ pub async fn video_status(
             return error(
                 &state,
                 StatusCode::BAD_GATEWAY,
-                "Qwen Model Studio video status request returned an error",
+                "Qwen video status request returned an error",
             );
         }
         let model = binding
@@ -446,7 +436,14 @@ pub async fn video_status(
             .unwrap_or("wan3.0-video");
         let created_at = binding.as_ref().map(|binding| binding.created_at);
         let duration = binding.as_ref().and_then(|binding| binding.duration);
-        let output = match translate_video_status(&value, task_id, model, created_at, duration) {
+        let output = match translate_video_status(
+            &value,
+            task_id,
+            model,
+            created_at,
+            duration,
+            account.service,
+        ) {
             Ok(output) => output,
             Err(message) => return error(&state, StatusCode::BAD_GATEWAY, message),
         };
@@ -479,9 +476,7 @@ fn build_image_payload(raw: &Value) -> Result<(String, Value, String), String> {
     .iter()
     .any(|field| raw.get(field).is_some())
     {
-        return Err(
-            "Qwen Model Studio image generation currently accepts text prompts only".to_string(),
-        );
+        return Err("Qwen image generation currently accepts text prompts only".to_string());
     }
     let prompt = raw
         .get("prompt")
@@ -639,17 +634,13 @@ fn selected_model(raw: &Value, endpoint: &str) -> Result<String, String> {
         .get("model")
         .and_then(Value::as_str)
         .ok_or_else(|| "model is required".to_string())?;
-    let (target, model) =
-        crate::source::v1::provider::explicit_provider_model(model).ok_or_else(|| {
-            "Qwen Model Studio media requests require an explicit cmp: model prefix".to_string()
-        })?;
+    let (target, model) = crate::source::v1::provider::explicit_provider_model(model)
+        .ok_or_else(|| "Qwen media requests require an explicit cmp: model prefix".to_string())?;
     if target != crate::source::TargetModel::Compatible {
-        return Err("Qwen Model Studio media requests require a cmp: model prefix".to_string());
+        return Err("Qwen media requests require a cmp: model prefix".to_string());
     }
-    if !accounts::supports_media_endpoint(Service::QwenModelStudio, &model, endpoint) {
-        return Err(
-            "the selected model does not support this Qwen Model Studio media endpoint".to_string(),
-        );
+    if !accounts::supports_qwen_media_endpoint(&model, endpoint) {
+        return Err("the selected model does not support this Qwen media endpoint".to_string());
     }
     Ok(model)
 }
@@ -766,7 +757,7 @@ fn image_urls(value: &Value) -> Result<Vec<String>, &'static str> {
     let choices = value
         .pointer("/output/choices")
         .and_then(Value::as_array)
-        .ok_or("Qwen Model Studio image response did not contain generated images")?;
+        .ok_or("Qwen image response did not contain generated images")?;
     for choice in choices {
         let Some(parts) = choice.pointer("/message/content").and_then(Value::as_array) else {
             continue;
@@ -782,7 +773,7 @@ fn image_urls(value: &Value) -> Result<Vec<String>, &'static str> {
         }
     }
     if urls.is_empty() {
-        Err("Qwen Model Studio image response did not contain generated images")
+        Err("Qwen image response did not contain generated images")
     } else {
         Ok(urls)
     }
@@ -796,19 +787,28 @@ fn provider_error_envelope(value: &Value) -> bool {
         && value.get("output").is_none()
 }
 
+fn qwen_account_provider_name(service: Service) -> &'static str {
+    match service {
+        Service::QwenTokenPlan => "qwen_token_plan",
+        Service::QwenModelStudio => "qwen_model_studio",
+        _ => "qwen",
+    }
+}
+
 fn translate_video_status(
     value: &Value,
     task_id: &str,
     model: &str,
     created_at: Option<i64>,
     duration: Option<i64>,
+    service: Service,
 ) -> Result<Value, &'static str> {
     let output = value.get("output").unwrap_or(value);
     let provider_status = output
         .get("task_status")
         .or_else(|| output.get("status"))
         .and_then(Value::as_str)
-        .ok_or("Qwen Model Studio video status response did not include a task status")?;
+        .ok_or("Qwen video status response did not include a task status")?;
     let normalized = provider_status.to_ascii_uppercase();
     let status = match normalized.as_str() {
         "PENDING" | "QUEUED" | "SUBMITTED" => "queued",
@@ -816,7 +816,7 @@ fn translate_video_status(
         "SUCCEEDED" | "SUCCESS" | "COMPLETED" => "completed",
         "FAILED" | "FAILURE" => "failed",
         "CANCELED" | "CANCELLED" => "cancelled",
-        _ => return Err("Qwen Model Studio returned an unknown video task status"),
+        _ => return Err("Qwen returned an unknown video task status"),
     };
     let url = if status == "completed" {
         Some(
@@ -824,7 +824,7 @@ fn translate_video_status(
                 .get("video_url")
                 .and_then(Value::as_str)
                 .filter(|url| !url.is_empty())
-                .ok_or("Qwen Model Studio completed video response did not include a video URL")?,
+                .ok_or("Qwen completed video response did not include a video URL")?,
         )
     } else {
         None
@@ -836,7 +836,7 @@ fn translate_video_status(
         "model":model,
         "status":status,
         "provider_status":provider_status,
-        "provider":"qwen_model_studio",
+        "provider":qwen_account_provider_name(service),
         "task_id":task_id,
         "created_at":created_at.unwrap_or(now),
         "completed_at":if matches!(status,"completed"|"failed"|"cancelled") { Some(now) } else { None },
@@ -872,7 +872,7 @@ fn accounts_for_video_task(
     state: &crate::AppState,
     binding: Option<&VideoTaskBinding>,
 ) -> Vec<(CompatibleAccount, bool)> {
-    let accounts = accounts::candidate_qwen_model_studio_accounts(state, "wan3.0-video");
+    let accounts = accounts::candidate_qwen_media_accounts(state, "wan3.0-video");
     match binding {
         Some(binding) => {
             let selected = accounts
@@ -900,21 +900,16 @@ fn accounts_for_video_task(
 }
 
 fn media_accounts(state: &crate::AppState, model: &str, endpoint: &str) -> Vec<CompatibleAccount> {
-    accounts::candidate_qwen_model_studio_accounts(state, model)
+    accounts::candidate_qwen_media_accounts(state, model)
         .into_iter()
         .filter(|account| accounts::supports_media_endpoint(account.service, model, endpoint))
         .collect()
 }
 
 fn qwen_endpoint(account: &CompatibleAccount, resource: &str) -> Result<String, &'static str> {
-    if account.service != Service::QwenModelStudio {
-        return Err("Qwen Model Studio account is required");
-    }
     let base = account
-        .base_url
-        .as_deref()
-        .ok_or("Qwen Model Studio workspace URL is missing")?;
-    let base = Service::model_studio_base_url(base)?;
+        .qwen_media_origin()
+        .ok_or("Qwen media account URL is invalid")?;
     Ok(format!("{base}/api/v1/services/{resource}"))
 }
 
@@ -938,7 +933,7 @@ fn error(state: &crate::AppState, status: StatusCode, message: impl Into<String>
 }
 
 fn safe_upstream_message(operation: &str, status: StatusCode) -> String {
-    format!("Qwen Model Studio {operation} request failed with HTTP {status}")
+    format!("Qwen {operation} request failed with HTTP {status}")
 }
 
 fn record_usage_or_unknown(
@@ -999,7 +994,7 @@ impl Drop for UsageGuard {
             crate::record_request_error_with_health(
                 &self.state,
                 &self.context,
-                "Qwen Model Studio media request was cancelled before completion",
+                "Qwen media request was cancelled before completion",
                 false,
             );
             self.settled = true;
@@ -1034,8 +1029,7 @@ impl Drop for AccountReservationGuard {
 }
 
 fn safe_image_url(value: &str) -> Result<String, &'static str> {
-    let url = reqwest::Url::parse(value)
-        .map_err(|_| "Qwen Model Studio returned an invalid image URL")?;
+    let url = reqwest::Url::parse(value).map_err(|_| "Qwen returned an invalid image URL")?;
     if url.scheme() != "https"
         || url.host_str().is_none_or(str::is_empty)
         || !url.username().is_empty()
@@ -1050,7 +1044,7 @@ fn safe_image_url(value: &str) -> Result<String, &'static str> {
                     .is_ok_and(|ip| !is_public_unicast_ip(ip))
         })
     {
-        return Err("Qwen Model Studio returned an unsafe image URL");
+        return Err("Qwen returned an unsafe image URL");
     }
     Ok(url.to_string())
 }
@@ -1059,29 +1053,26 @@ async fn image_as_base64(value: &str) -> Result<String, &'static str> {
     if let Some((metadata, data)) = value.split_once(',') {
         if metadata.starts_with("data:image/") && metadata.ends_with(";base64") {
             let decoded = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data)
-                .map_err(|_| "Qwen Model Studio returned invalid base64 image data")?;
+                .map_err(|_| "Qwen returned invalid base64 image data")?;
             if decoded.len() > MAX_IMAGE_BYTES {
-                return Err("Qwen Model Studio image exceeded the download size limit");
+                return Err("Qwen image exceeded the download size limit");
             }
             return Ok(data.to_string());
         }
     }
     let url = safe_image_url(value)?;
-    let mut url =
-        reqwest::Url::parse(&url).map_err(|_| "Qwen Model Studio returned an invalid image URL")?;
+    let mut url = reqwest::Url::parse(&url).map_err(|_| "Qwen returned an invalid image URL")?;
     const MAX_REDIRECTS: usize = 3;
     for redirects in 0..=MAX_REDIRECTS {
-        let host = url
-            .host_str()
-            .ok_or("Qwen Model Studio returned an invalid image URL")?;
+        let host = url.host_str().ok_or("Qwen returned an invalid image URL")?;
         let port = url
             .port_or_known_default()
-            .ok_or("Qwen Model Studio returned an invalid image URL")?;
+            .ok_or("Qwen returned an invalid image URL")?;
         let addresses = match host.parse::<IpAddr>() {
             Ok(address) => vec![SocketAddr::new(address, port)],
             Err(_) => tokio::net::lookup_host((host, port))
                 .await
-                .map_err(|_| "Qwen Model Studio image download failed")?
+                .map_err(|_| "Qwen image download failed")?
                 .collect::<Vec<_>>(),
         };
         if addresses.is_empty()
@@ -1089,7 +1080,7 @@ async fn image_as_base64(value: &str) -> Result<String, &'static str> {
                 .iter()
                 .any(|address| !is_public_unicast_ip(address.ip()))
         {
-            return Err("Qwen Model Studio returned an unsafe image URL");
+            return Err("Qwen returned an unsafe image URL");
         }
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -1098,29 +1089,29 @@ async fn image_as_base64(value: &str) -> Result<String, &'static str> {
             .no_proxy()
             .resolve_to_addrs(host, &addresses)
             .build()
-            .map_err(|_| "Qwen Model Studio image download failed")?;
+            .map_err(|_| "Qwen image download failed")?;
         let response = client
             .get(url.clone())
             .send()
             .await
-            .map_err(|_| "Qwen Model Studio image download failed")?;
+            .map_err(|_| "Qwen image download failed")?;
         if response.status().is_redirection() {
             if redirects == MAX_REDIRECTS {
-                return Err("Qwen Model Studio image download exceeded redirect limit");
+                return Err("Qwen image download exceeded redirect limit");
             }
             let location = response
                 .headers()
                 .get(header::LOCATION)
                 .and_then(|value| value.to_str().ok())
-                .ok_or("Qwen Model Studio image download redirect was invalid")?;
+                .ok_or("Qwen image download redirect was invalid")?;
             url = url
                 .join(location)
-                .map_err(|_| "Qwen Model Studio image download redirect was invalid")?;
+                .map_err(|_| "Qwen image download redirect was invalid")?;
             safe_image_url(url.as_str())?;
             continue;
         }
         if !response.status().is_success() {
-            return Err("Qwen Model Studio image download failed");
+            return Err("Qwen image download failed");
         }
         let content_type = response
             .headers()
@@ -1128,20 +1119,20 @@ async fn image_as_base64(value: &str) -> Result<String, &'static str> {
             .and_then(|value| value.to_str().ok())
             .unwrap_or("");
         if !content_type.to_ascii_lowercase().starts_with("image/") {
-            return Err("Qwen Model Studio image download returned a non-image response");
+            return Err("Qwen image download returned a non-image response");
         }
         if response
             .content_length()
             .is_some_and(|length| length > MAX_IMAGE_BYTES as u64)
         {
-            return Err("Qwen Model Studio image exceeded the download size limit");
+            return Err("Qwen image exceeded the download size limit");
         }
         let mut stream = response.bytes_stream();
         let mut image = Vec::new();
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|_| "Qwen Model Studio image download failed")?;
+            let chunk = chunk.map_err(|_| "Qwen image download failed")?;
             if image.len().saturating_add(chunk.len()) > MAX_IMAGE_BYTES {
-                return Err("Qwen Model Studio image exceeded the download size limit");
+                return Err("Qwen image exceeded the download size limit");
             }
             image.extend_from_slice(&chunk);
         }
@@ -1150,7 +1141,7 @@ async fn image_as_base64(value: &str) -> Result<String, &'static str> {
             image,
         ));
     }
-    Err("Qwen Model Studio image download exceeded redirect limit")
+    Err("Qwen image download exceeded redirect limit")
 }
 
 fn is_public_unicast_ip(address: IpAddr) -> bool {
@@ -1217,6 +1208,27 @@ mod tests {
         assert_eq!(payload["parameters"]["negative_prompt"], "blurry");
         assert_eq!(payload["parameters"]["seed"], 7);
         assert_eq!(format, "b64_json");
+    }
+
+    #[test]
+    fn ac_023_token_plan_image_and_video_routes_use_provider_media_origin() {
+        let account = CompatibleAccount {
+            service: Service::QwenTokenPlan,
+            api_key: "selected-token-plan-key".into(),
+            base_url: Some("https://token-plan.maas.qwencloudapi.com/compatible-mode/v1".into()),
+            anthropic_base_url: Some(
+                "https://token-plan.maas.qwencloudapi.com/apps/anthropic".into(),
+            ),
+            ..Default::default()
+        };
+        assert_eq!(
+            qwen_endpoint(&account, IMAGE_RESOURCE).unwrap(),
+            "https://token-plan.maas.qwencloudapi.com/api/v1/services/aigc/multimodal-generation/generation"
+        );
+        assert_eq!(
+            qwen_endpoint(&account, VIDEO_RESOURCE).unwrap(),
+            "https://token-plan.maas.qwencloudapi.com/api/v1/services/aigc/video-generation/video-synthesis"
+        );
     }
 
     #[test]
@@ -1287,14 +1299,42 @@ mod tests {
             "wan3.0-video",
             Some(10),
             Some(8),
+            Service::QwenModelStudio,
         )
         .unwrap();
         assert_eq!(pending["status"], "in_progress");
         assert_eq!(pending["seconds"], 8);
-        let complete = translate_video_status(&json!({"output":{"task_status":"SUCCEEDED","video_url":"https://cdn.example/video.mp4"}}), "task_1", "wan3.0-video", Some(10), Some(8)).unwrap();
+        let complete = translate_video_status(
+            &json!({"output":{"task_status":"SUCCEEDED","video_url":"https://cdn.example/video.mp4"}}),
+            "task_1",
+            "wan3.0-video",
+            Some(10),
+            Some(8),
+            Service::QwenModelStudio,
+        )
+        .unwrap();
         assert_eq!(complete["status"], "completed");
+        assert_eq!(complete["provider"], "qwen_model_studio");
         assert_eq!(complete["url"], "https://cdn.example/video.mp4");
-        let failed = translate_video_status(&json!({"output":{"task_status":"FAILED","message":"private key and provider internals"}}), "task_1", "wan3.0-video", None, None).unwrap();
+        let token_plan = translate_video_status(
+            &json!({"output":{"task_status":"RUNNING"}}),
+            "task_1",
+            "wan3.0-video",
+            None,
+            None,
+            Service::QwenTokenPlan,
+        )
+        .unwrap();
+        assert_eq!(token_plan["provider"], "qwen_token_plan");
+        let failed = translate_video_status(
+            &json!({"output":{"task_status":"FAILED","message":"private key and provider internals"}}),
+            "task_1",
+            "wan3.0-video",
+            None,
+            None,
+            Service::QwenModelStudio,
+        )
+        .unwrap();
         assert_eq!(failed["error"]["message"], "Video generation failed");
         assert!(failed.to_string().contains("private key") == false);
     }

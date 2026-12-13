@@ -1,10 +1,14 @@
-# Qwen Model Studio Audio
+# Qwen Audio
 
-IO Gateway supports Qwen Model Studio audio through an explicitly configured **Compatible** account. This is separate from Qwen OAuth (`qwn:`) and Qwen Cloud Token Plan or Pay-as-you-go accounts. Clients keep the `cmp:` prefix; the audio adapter removes it only when building the selected Model Studio request.
+IO Gateway supports Qwen ASR, TTS, and realtime through explicitly configured **Compatible** accounts for Qwen Cloud Token Plan and Qwen Model Studio. This is separate from Qwen OAuth (`qwn:`) and Pay-as-you-go accounts. Clients keep the `cmp:` prefix; the audio adapter removes it only when building the provider request.
+
+If you already use Qwen Cloud Token Plan, keep its existing compatible-mode and Anthropic URLs. The media adapter derives `https://token-plan.maas.qwencloudapi.com` from the saved compatible-mode URL and calls Qwen's root-level media API. It does not change either chat URL. Model Studio accounts continue to use their workspace origin.
 
 ## Configure an account
 
-In the web dashboard, choose **Add account → Compatible API → Qwen Model Studio**. Enter a name, the workspace origin, the Model Studio API key, and the upstream model IDs. The workspace origin must include the workspace ID and region in its host, for example:
+For a Token Plan account, choose **Add account → Compatible API → Qwen Cloud Token Plan** and keep the standard URLs shown by the editor. Add the audio model IDs to the account if they are not already listed.
+
+For Model Studio, choose **Add account → Compatible API → Qwen Model Studio**. Enter a name, the workspace origin, the Model Studio API key, and the upstream model IDs. The workspace origin must include the workspace ID and region in its host, for example:
 
 ```text
 https://<workspace-id>.cn-beijing.maas.aliyuncs.com
@@ -24,13 +28,13 @@ In the TUI, choose **13 / Qwen Model Studio** when adding an account, or select 
 
 ## Supported models and routes
 
-| Gateway model | Route | Model Studio request |
+| Gateway model | Route | Upstream request |
 | --- | --- | --- |
 | `cmp:qwen-audio-3.0-asr-flash` | `POST /v1/audio/transcriptions` | `POST /api/v1/services/aigc/multimodal-generation/generation` |
 | `cmp:qwen-audio-3.0-tts-plus` | `POST /v1/audio/speech` | `POST /api/v1/services/audio/tts/SpeechSynthesizer` |
 | `cmp:qwen-audio-3.0-realtime-plus` | `GET /v1/realtime?model=cmp%3Aqwen-audio-3.0-realtime-plus` | WebSocket `/api-ws/v1/realtime?model=qwen-audio-3.0-realtime-plus` |
 
-The gateway API key authenticates the client request. The selected Compatible account supplies the workspace host and Model Studio API key. The workspace URL must use the documented HTTPS origin shape `https://{workspaceId}.{region}.maas.aliyuncs.com`; other hosts are rejected before the account key is sent. Generic Compatible accounts and Qwen OAuth accounts cannot use these Qwen-only audio routes. A model appearing in `/v1/models` does not mean it supports every route: model entries include `endpoint_support` metadata for transcription, speech, realtime, image generation, and video generation.
+The gateway API key authenticates the client request. The selected Compatible account supplies the upstream credential and origin. Token Plan media requests use the official Token Plan host; Model Studio requests use a validated workspace origin of the form `https://{workspaceId}.{region}.maas.aliyuncs.com`. Generic Compatible accounts, Pay-as-you-go accounts, and Qwen OAuth accounts cannot use these Qwen-only audio routes. A model appearing in `/v1/models` does not mean it supports every route: model entries include `endpoint_support` metadata for transcription, speech, realtime, image generation, and video generation.
 
 ### Transcription (ASR)
 
@@ -47,7 +51,7 @@ curl http://127.0.0.1:8319/v1/audio/transcriptions \
   -F 'timestamp_granularities[]=word'
 ```
 
-The adapter accepts AAC, AMR, AVI, FLAC, FLV, M4A, MKV, MOV, MP3, MP4, MPEG, OGG, OPUS, WAV, WEBM, WMA, and WMV files. It sends the file as a base64 data URI, maps `language` to Model Studio `language_hints`, and maps `prompt` to text context. Supported response formats are `json`, `text`, `verbose_json`, `srt`, and `vtt`. Subtitle output is built from returned sentence timestamps. `verbose_json` includes `language`, using `unknown` when neither the provider nor the request gives a language. It accepts repeated `timestamp_granularities[]` fields with `segment` and/or `word`; when omitted, it returns segment timestamps by default. The response includes only the selected `segments` and `words` arrays, maps Qwen millisecond word times to seconds, preserves word punctuation, and maps reported input duration to OpenAI's `usage` shape. Diarized output is not implemented.
+The adapter accepts AAC, AMR, AVI, FLAC, FLV, M4A, MKV, MOV, MP3, MP4, MPEG, OGG, OPUS, WAV, WEBM, WMA, and WMV files. It sends the file as a base64 data URI, maps `language` to the provider's `language_hints`, and maps `prompt` to text context. Supported response formats are `json`, `text`, `verbose_json`, `srt`, and `vtt`. Subtitle output is built from returned sentence timestamps. `verbose_json` includes `language`, using `unknown` when neither the provider nor the request gives a language. It accepts repeated `timestamp_granularities[]` fields with `segment` and/or `word`; when omitted, it returns segment timestamps by default. The response includes only the selected `segments` and `words` arrays, maps Qwen millisecond word times to seconds, preserves word punctuation, and maps reported input duration to OpenAI's `usage` shape. Diarized output is not implemented.
 
 The gateway applies its configured request-body limit to the complete multipart request, including framing overhead. The default maximum is 16 MiB. Configure `request_body_limit_enabled` and `max_request_body_bytes` to change this limit; see the [operator guide](operator-guide.md).
 
@@ -55,29 +59,29 @@ The adapter sets `X-DashScope-SSE: enable` when the client sends `stream=true`, 
 
 ### Speech (TTS)
 
-Send an OpenAI-compatible JSON request. `response_format` supports `mp3` (default), `opus`, `wav`, and `pcm`; `speed` must be between `0.5` and `2.0`. Optional `language` and `instructions` are mapped to Model Studio hints.
+Send an OpenAI-compatible JSON request. `response_format` supports `mp3` (default), `opus`, `wav`, and `pcm`; `speed` must be between `0.5` and `2.0`. Optional `language` and `instructions` are mapped to provider hints. Use a documented voice for the selected Qwen TTS model, such as `longanlingxin` for `qwen-audio-3.0-tts-plus`.
 
 ```sh
 curl http://127.0.0.1:8319/v1/audio/speech \
   -H "Authorization: Bearer $IO_GATEWAY_KEY" \
   -H 'Content-Type: application/json' \
-  -d '{"model":"cmp:qwen-audio-3.0-tts-plus","input":"Hello there.","voice":"longan","response_format":"mp3"}' \
+  -d '{"model":"cmp:qwen-audio-3.0-tts-plus","input":"Hello there.","voice":"longanlingxin","response_format":"mp3"}' \
   --output speech.mp3
 ```
 
-By default the gateway returns audio bytes. Set `stream=true` for incremental audio bytes or `stream_format="sse"` for `audio.speech.started`, `audio.speech.delta`, and `audio.speech.done` events. The gateway sets Model Studio's `X-DashScope-SSE: enable` only for streaming requests; it omits that header for completed JSON responses, as required by the provider contract.
+By default the gateway returns audio bytes. Set `stream=true` for incremental audio bytes or `stream_format="sse"` for `audio.speech.started`, `audio.speech.delta`, and `audio.speech.done` events. The gateway sets `X-DashScope-SSE: enable` only for streaming requests; it omits that header for completed JSON responses, as required by the provider contract.
 
-Model Studio can return audio bytes, SSE audio chunks, base64 audio in JSON, or a temporary audio URL. Its documented URL is valid for 24 hours and the hostname is not fixed. When fetching URL output, the gateway requires HTTPS, rejects credentials and private or loopback destinations, validates every redirect and resolved address, and does not send the account API key to the download host.
+Qwen can return audio bytes, SSE audio chunks, base64 audio in JSON, or a temporary audio URL. Its documented URL is valid for 24 hours and the hostname is not fixed. When fetching URL output, the gateway requires HTTPS, rejects credentials and private or loopback destinations, validates every redirect and resolved address, and does not send the account API key to the download host.
 
 ### Realtime
 
-Open a WebSocket connection to `/v1/realtime` with the explicit `model` query and a gateway bearer key. The gateway authenticates the upstream handshake using the selected account's Model Studio key, removes the `cmp:` prefix, and forwards text, binary, ping/pong, and close frames in both directions. Provider close codes are retained while provider-supplied close reasons are replaced with a fixed message. Only the `model` query is sent upstream; other client query parameters are discarded.
+Open a WebSocket connection to `/v1/realtime` with the explicit `model` query and a gateway bearer key. The gateway authenticates the upstream handshake using the selected account's key, removes the `cmp:` prefix, and forwards text, binary, ping/pong, and close frames in both directions. Provider close codes are retained while provider-supplied close reasons are replaced with a fixed message. Only the `model` query is sent upstream; other client query parameters are discarded.
 
 ## API-key accounting and errors
 
-Every dispatch passes through managed API-key authorization, account scope, request limits, renewable quotas, and budget reservation. Request-count quotas apply to ASR, TTS, and realtime. Audio input cannot be measured reliably for strict input-token policies, so ASR and realtime requests with such a policy fail before provider dispatch. Realtime sessions without reportable final usage settle conservatively as unknown. When Model Studio reports ASR duration or TTS character usage without token counts, usage history retains that provider-reported value without treating it as tokens; token-based budgets remain conservatively settled as unknown.
+Every dispatch passes through managed API-key authorization, account scope, request limits, renewable quotas, and budget reservation. Request-count quotas apply to ASR, TTS, and realtime. Audio input cannot be measured reliably for strict input-token policies, so ASR and realtime requests with such a policy fail before provider dispatch. Realtime sessions without reportable final usage settle conservatively as unknown. When Qwen reports ASR duration or TTS character usage without token counts, usage history retains that provider-reported value without treating it as tokens; token-based budgets remain conservatively settled as unknown.
 
-Provider error bodies and WebSocket close reasons are not returned to clients. The gateway returns bounded, sanitized errors and does not log the Model Studio key or audio data. Cancellation stops the streamed upstream response and settles managed-key accounting once without marking the provider account unhealthy.
+Provider error bodies and WebSocket close reasons are not returned to clients. The gateway returns bounded, sanitized errors and does not log the provider key or audio data. Cancellation stops the streamed upstream response and settles managed-key accounting once without marking the provider account unhealthy.
 
 ## Official provider references
 

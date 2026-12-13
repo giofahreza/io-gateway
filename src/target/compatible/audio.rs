@@ -70,7 +70,7 @@ where
             error(
                 &state,
                 StatusCode::BAD_REQUEST,
-                "Compatible audio supports transcription and speech requests for configured Qwen Model Studio accounts",
+                "Compatible audio supports transcription and speech requests for configured Qwen accounts",
             )
         }
     }
@@ -109,7 +109,7 @@ pub async fn realtime(
         return error(
             &state,
             StatusCode::BAD_REQUEST,
-            "Qwen realtime is available only through a Qwen Model Studio Compatible account",
+            "Qwen realtime is available only through a Qwen Token Plan or Model Studio Compatible account",
         );
     }
     if !authenticated.access.allows_provider("compatible") {
@@ -184,7 +184,7 @@ pub async fn realtime(
         return error(
             &state,
             StatusCode::SERVICE_UNAVAILABLE,
-            "No enabled Qwen Model Studio Compatible account offers this realtime model",
+            "No enabled Qwen media account offers this realtime model",
         );
     }
     let mut last_error = None;
@@ -217,8 +217,8 @@ pub async fn realtime(
         let mut request = match upstream_url.as_str().into_client_request() {
             Ok(request) => request,
             Err(_) => {
-                usage_guard.fail("Qwen Model Studio realtime URL is invalid");
-                last_error = Some("Qwen Model Studio realtime URL is invalid");
+                usage_guard.fail("Qwen realtime URL is invalid");
+                last_error = Some("Qwen realtime URL is invalid");
                 if index + 1 < accounts.len() {
                     continue;
                 }
@@ -228,8 +228,8 @@ pub async fn realtime(
         let authorization = match HeaderValue::from_str(&format!("Bearer {}", account.api_key)) {
             Ok(value) => value,
             Err(_) => {
-                usage_guard.fail("Qwen Model Studio credential is invalid");
-                last_error = Some("Qwen Model Studio credential is invalid");
+                usage_guard.fail("Qwen credential is invalid");
+                last_error = Some("Qwen credential is invalid");
                 if index + 1 < accounts.len() {
                     continue;
                 }
@@ -247,7 +247,7 @@ pub async fn realtime(
         let upstream = match connected {
             Ok(Ok((upstream, _response))) => upstream,
             _ => {
-                let message = "Qwen Model Studio realtime handshake failed";
+                let message = "Qwen realtime handshake failed";
                 usage_guard.fail(message);
                 last_error = Some(message);
                 if index + 1 < accounts.len() {
@@ -263,23 +263,17 @@ pub async fn realtime(
     error(
         &state,
         StatusCode::BAD_GATEWAY,
-        last_error.unwrap_or("Qwen Model Studio realtime handshake failed"),
+        last_error.unwrap_or("Qwen realtime handshake failed"),
     )
 }
 
 fn qwen_realtime_url(account: &CompatibleAccount, model: &str) -> Result<url::Url, &'static str> {
-    if account.service != Service::QwenModelStudio {
-        return Err("Qwen Model Studio account is required");
-    }
     let base = account
-        .base_url
-        .as_deref()
-        .ok_or("Qwen Model Studio workspace URL is missing")?;
-    let base = Service::model_studio_base_url(base)?;
-    let mut url =
-        url::Url::parse(&base).map_err(|_| "Qwen Model Studio workspace URL is invalid")?;
+        .qwen_media_origin()
+        .ok_or("Qwen media account URL is invalid")?;
+    let mut url = url::Url::parse(&base).map_err(|_| "Qwen media account URL is invalid")?;
     url.set_scheme(if url.scheme() == "https" { "wss" } else { "ws" })
-        .map_err(|_| "Qwen Model Studio workspace URL is invalid")?;
+        .map_err(|_| "Qwen workspace URL is invalid")?;
     url.set_path("/api-ws/v1/realtime");
     // Qwen documents `model` as the handshake query. Session options travel
     // in realtime events; forwarding arbitrary client query parameters could
@@ -308,7 +302,7 @@ async fn websocket_bridge(
                     Some(Ok(message)) => {
                         let close = matches!(message, AxumMessage::Close(_));
                         if let Err(_) = upstream_sink.send(to_upstream_message(message)).await {
-                            guard.fail("Qwen Model Studio realtime upstream write failed");
+                            guard.fail("Qwen realtime upstream write failed");
                             break;
                         }
                         if close { break; }
@@ -328,7 +322,7 @@ async fn websocket_bridge(
                         if let UpstreamMessage::Text(text) = &message {
                             if let Ok(value) = serde_json::from_str::<Value>(text.as_ref()) {
                                 if let Some(sanitized) = sanitized_realtime_error_frame(&value) {
-                                    guard.fail("Qwen Model Studio realtime request failed");
+                                    guard.fail("Qwen realtime request failed");
                                     provider_error = true;
                                     message = UpstreamMessage::Text(sanitized.into());
                                 } else if let Some(current) = value.pointer("/response/usage").or_else(|| value.get("usage")) {
@@ -351,7 +345,7 @@ async fn websocket_bridge(
                         if close { break; }
                     }
                     Some(Err(_)) => {
-                        guard.fail("Qwen Model Studio realtime upstream closed with an error");
+                        guard.fail("Qwen realtime upstream closed with an error");
                         let _ = client_sink.send(AxumMessage::Close(Some(AxumCloseFrame {
                             code: 1011,
                             reason: "upstream websocket error".into(),
@@ -402,7 +396,7 @@ fn sanitized_realtime_error_frame(value: &Value) -> Option<String> {
     Some(
         json!({
             "type":event_type,
-            "error":{"message":"Qwen Model Studio realtime request failed"}
+            "error":{"message":"Qwen realtime request failed"}
         })
         .to_string(),
     )
@@ -434,7 +428,7 @@ fn to_axum_message(message: tokio_tungstenite::tungstenite::Message) -> Option<A
             // Close reasons are provider-controlled text just like error
             // payloads. Do not expose a credential, signed URL, or other
             // provider detail to the gateway client.
-            reason: "Qwen Model Studio realtime session closed".into(),
+            reason: "Qwen realtime session closed".into(),
         }))),
         Message::Frame(_) => None,
     }
@@ -461,10 +455,10 @@ fn selected_model(model: &str, endpoint: &str) -> Result<String, Response> {
     };
     if target != crate::source::TargetModel::Compatible {
         return Err(unsupported(
-            "Qwen Audio is available only through a Qwen Model Studio Compatible account",
+            "Qwen Audio is available only through a Qwen Token Plan or Model Studio Compatible account",
         ));
     }
-    if !accounts::supports_audio_endpoint(Service::QwenModelStudio, &upstream_model, endpoint) {
+    if !accounts::supports_qwen_audio_endpoint(&upstream_model, endpoint) {
         return Err(unsupported_for_endpoint(endpoint));
     }
     Ok(upstream_model)
@@ -476,9 +470,9 @@ fn unsupported(message: &'static str) -> Response {
 
 fn unsupported_for_endpoint(endpoint: &str) -> Response {
     let message = match endpoint {
-        ASR_PATH => "the selected model is not a Qwen Model Studio ASR model",
-        TTS_PATH => "the selected model is not a Qwen Model Studio TTS model",
-        "realtime" => "the selected model is not a Qwen Model Studio realtime model",
+        ASR_PATH => "the selected model is not a Qwen ASR model",
+        TTS_PATH => "the selected model is not a Qwen TTS model",
+        "realtime" => "the selected model is not a Qwen realtime model",
         _ => "the selected model does not support this Qwen Audio endpoint",
     };
     unsupported(message)
@@ -512,14 +506,9 @@ impl<'a> JsonError<'a> {
 }
 
 fn qwen_endpoint(account: &CompatibleAccount, resource: &str) -> Result<String, &'static str> {
-    if account.service != Service::QwenModelStudio {
-        return Err("Qwen Model Studio account is required");
-    }
     let base = account
-        .base_url
-        .as_deref()
-        .ok_or("Qwen Model Studio workspace URL is missing")?;
-    let base = Service::model_studio_base_url(base)?;
+        .qwen_media_origin()
+        .ok_or("Qwen media account URL is invalid")?;
     Ok(format!("{base}/api/v1/services/{resource}"))
 }
 
@@ -550,11 +539,11 @@ fn usage_metrics(usage: Option<&Value>) -> crate::UsageMetrics {
 }
 
 fn safe_upstream_message(status: StatusCode) -> String {
-    format!("Qwen Model Studio audio request failed with HTTP {status}")
+    format!("Qwen audio request failed with HTTP {status}")
 }
 
 fn qwen_accounts(state: &crate::AppState, model: &str, endpoint: &str) -> Vec<CompatibleAccount> {
-    accounts::candidate_qwen_model_studio_accounts(state, model)
+    accounts::candidate_qwen_media_accounts(state, model)
         .into_iter()
         .filter(|account| accounts::supports_audio_endpoint(account.service, model, endpoint))
         .collect()
@@ -598,7 +587,7 @@ async fn transcriptions(state: crate::AppState, headers: HeaderMap, body: Bytes)
         return error(
             &state,
             StatusCode::BAD_REQUEST,
-            "Qwen Model Studio ASR accepts AAC, AMR, AVI, FLAC, FLV, M4A, MKV, MOV, MP3, MP4, MPEG, OGG, OPUS, WAV, WEBM, WMA, and WMV files",
+            "Qwen ASR accepts AAC, AMR, AVI, FLAC, FLV, M4A, MKV, MOV, MP3, MP4, MPEG, OGG, OPUS, WAV, WEBM, WMA, and WMV files",
         );
     };
     let fields = crate::source::v1::audio::multipart_text_fields(&form);
@@ -614,7 +603,7 @@ async fn transcriptions(state: crate::AppState, headers: HeaderMap, body: Bytes)
         return error(
             &state,
             StatusCode::BAD_REQUEST,
-            "Qwen Model Studio transcription supports json, text, verbose_json, srt, and vtt response formats",
+            "Qwen transcription supports json, text, verbose_json, srt, and vtt response formats",
         );
     }
     let timestamp_granularities = match parse_timestamp_granularities(&form, response_format) {
@@ -667,7 +656,7 @@ async fn transcriptions(state: crate::AppState, headers: HeaderMap, body: Bytes)
             return error(
                 &state,
                 StatusCode::BAD_REQUEST,
-                "Qwen Model Studio ASR does not support nonzero temperature",
+                "Qwen ASR does not support nonzero temperature",
             );
         }
     }
@@ -682,7 +671,7 @@ async fn transcriptions(state: crate::AppState, headers: HeaderMap, body: Bytes)
         return error(
             &state,
             StatusCode::SERVICE_UNAVAILABLE,
-            "No enabled Qwen Model Studio Compatible account offers this ASR model",
+            "No enabled Qwen Compatible account offers this ASR model",
         );
     }
     let request_prompt = prompt_metrics(&json!({"model":model,"input":fields.get("prompt")}));
@@ -722,7 +711,7 @@ async fn transcriptions(state: crate::AppState, headers: HeaderMap, body: Bytes)
             .post(url)
             .bearer_auth(&account.api_key)
             .header(header::CONTENT_TYPE, "application/json")
-            // Qwen Model Studio accepts SSE requests for this API. Qwen 3.0
+            // Qwen accepts SSE requests for this API. Qwen 3.0
             // may still return a single JSON result for short audio, which is
             // converted to gateway SSE below when the client requested it.
             .header("X-DashScope-SSE", if stream { "enable" } else { "disable" })
@@ -730,7 +719,7 @@ async fn transcriptions(state: crate::AppState, headers: HeaderMap, body: Bytes)
         let upstream = match request.send().await {
             Ok(response) => response,
             Err(_) => {
-                let message = "Qwen Model Studio audio connection failed";
+                let message = "Qwen audio connection failed";
                 usage_guard.fail(message);
                 last_error = Some((StatusCode::BAD_GATEWAY, message.to_string()));
                 if index + 1 < accounts.len() {
@@ -761,7 +750,7 @@ async fn transcriptions(state: crate::AppState, headers: HeaderMap, body: Bytes)
             match collect_transcription_sse(upstream).await {
                 Ok(value) => value,
                 Err(()) => {
-                    let message = "Qwen Model Studio returned an invalid transcription stream";
+                    let message = "Qwen returned an invalid transcription stream";
                     usage_guard.fail(message);
                     return error(&state, StatusCode::BAD_GATEWAY, message);
                 }
@@ -770,14 +759,14 @@ async fn transcriptions(state: crate::AppState, headers: HeaderMap, body: Bytes)
             match upstream.json::<Value>().await {
                 Ok(value) => value,
                 Err(_) => {
-                    let message = "Qwen Model Studio returned invalid transcription JSON";
+                    let message = "Qwen returned invalid transcription JSON";
                     usage_guard.fail(message);
                     return error(&state, StatusCode::BAD_GATEWAY, message);
                 }
             }
         };
         if provider_error_envelope(&result) {
-            let message = "Qwen Model Studio transcription returned an error";
+            let message = "Qwen transcription returned an error";
             usage_guard.fail(message);
             return error(&state, StatusCode::BAD_GATEWAY, message);
         }
@@ -798,7 +787,7 @@ async fn transcriptions(state: crate::AppState, headers: HeaderMap, body: Bytes)
     }
     let (status, message) = last_error.unwrap_or((
         StatusCode::BAD_GATEWAY,
-        "Qwen Model Studio audio request failed".to_string(),
+        "Qwen audio request failed".to_string(),
     ));
     error(&state, status, message)
 }
@@ -1452,7 +1441,7 @@ fn transcript_sse_response(
             match chunk {
                 Ok(chunk) => pending.extend_from_slice(&chunk),
                 Err(_) => {
-                    guard.fail("Qwen Model Studio transcription stream failed");
+                    guard.fail("Qwen transcription stream failed");
                     stream_error = true;
                     yield Err::<Bytes, io::Error>(io::Error::other("transcription stream failed"));
                     break;
@@ -1463,9 +1452,9 @@ fn transcript_sse_response(
                     Ok(Some(delta)) => yield Ok::<Bytes, io::Error>(sse_message("transcript.text.delta", &json!({"type":"transcript.text.delta","delta":delta}))),
                     Ok(None) => {},
                     Err(()) => {
-                        guard.fail("Qwen Model Studio transcription stream returned an error");
+                        guard.fail("Qwen transcription stream returned an error");
                         stream_error = true;
-                        yield Ok::<Bytes, io::Error>(sse_message("error", &json!({"type":"error","error":{"message":"Qwen Model Studio transcription failed"}})));
+                        yield Ok::<Bytes, io::Error>(sse_message("error", &json!({"type":"error","error":{"message":"Qwen transcription failed"}})));
                         break;
                     }
                 }
@@ -1477,9 +1466,9 @@ fn transcript_sse_response(
                 Ok(Some(delta)) => yield Ok::<Bytes, io::Error>(sse_message("transcript.text.delta", &json!({"type":"transcript.text.delta","delta":delta}))),
                 Ok(None) => {},
                 Err(()) => {
-                    guard.fail("Qwen Model Studio transcription stream returned an error");
+                    guard.fail("Qwen transcription stream returned an error");
                     stream_error = true;
-                    yield Ok::<Bytes, io::Error>(sse_message("error", &json!({"type":"error","error":{"message":"Qwen Model Studio transcription failed"}})));
+                    yield Ok::<Bytes, io::Error>(sse_message("error", &json!({"type":"error","error":{"message":"Qwen transcription failed"}})));
                 }
             }
         }
@@ -1579,7 +1568,7 @@ where
         return error(
             &state,
             StatusCode::BAD_REQUEST,
-            "Qwen Model Studio TTS supports mp3, opus, wav, and pcm response formats",
+            "Qwen TTS supports mp3, opus, wav, and pcm response formats",
         );
     }
     let stream_format = match optional_string_field(&value, "stream_format") {
@@ -1615,7 +1604,7 @@ where
         return error(
             &state,
             StatusCode::BAD_REQUEST,
-            "Qwen Model Studio TTS speed must be between 0.5 and 2.0",
+            "Qwen TTS speed must be between 0.5 and 2.0",
         );
     }
     let mut input = json!({
@@ -1673,7 +1662,7 @@ where
         return error(
             &state,
             StatusCode::SERVICE_UNAVAILABLE,
-            "No enabled Qwen Model Studio Compatible account offers this TTS model",
+            "No enabled Qwen Compatible account offers this TTS model",
         );
     }
     let request_prompt = prompt_metrics(&value);
@@ -1723,7 +1712,7 @@ where
         let upstream = match request.send().await {
             Ok(response) => response,
             Err(_) => {
-                let message = "Qwen Model Studio audio connection failed";
+                let message = "Qwen audio connection failed";
                 usage_guard.fail(message);
                 last_error = Some((StatusCode::BAD_GATEWAY, message.to_string()));
                 if index + 1 < accounts.len() {
@@ -1779,13 +1768,13 @@ where
         let result = match upstream.json::<Value>().await {
             Ok(value) => value,
             Err(_) => {
-                let message = "Qwen Model Studio returned invalid speech JSON";
+                let message = "Qwen returned invalid speech JSON";
                 usage_guard.fail(message);
                 return error(&state, StatusCode::BAD_GATEWAY, message);
             }
         };
         if provider_error_envelope(&result) {
-            let message = "Qwen Model Studio speech request returned an error";
+            let message = "Qwen speech request returned an error";
             usage_guard.fail(message);
             return error(&state, StatusCode::BAD_GATEWAY, message);
         }
@@ -1809,7 +1798,7 @@ where
                 match base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data) {
                     Ok(bytes) => Bytes::from(bytes),
                     Err(_) => {
-                        let message = "Qwen Model Studio returned invalid audio data";
+                        let message = "Qwen returned invalid audio data";
                         usage_guard.fail(message);
                         return error(&state, StatusCode::BAD_GATEWAY, message);
                     }
@@ -1818,8 +1807,7 @@ where
             return audio_response(bytes, audio_format);
         }
         let Some(audio_url) = result.pointer("/output/audio/url").and_then(Value::as_str) else {
-            let message =
-                "Qwen Model Studio speech response did not contain audio data or a download URL";
+            let message = "Qwen speech response did not contain audio data or a download URL";
             usage_guard.fail(message);
             return error(&state, StatusCode::BAD_GATEWAY, message);
         };
@@ -1833,7 +1821,7 @@ where
         let download = match download_audio_url(audio_url).await {
             Ok(response) => response,
             Err(_) => {
-                let message = "Qwen Model Studio audio download failed";
+                let message = "Qwen audio download failed";
                 usage_guard.fail(message);
                 return error(&state, StatusCode::BAD_GATEWAY, message);
             }
@@ -1842,7 +1830,7 @@ where
     }
     let (status, message) = last_error.unwrap_or((
         StatusCode::BAD_GATEWAY,
-        "Qwen Model Studio audio request failed".to_string(),
+        "Qwen audio request failed".to_string(),
     ));
     error(&state, status, message)
 }
@@ -1867,7 +1855,7 @@ where
         let bytes = match base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data) {
             Ok(bytes) => Bytes::from(bytes),
             Err(_) => {
-                let message = "Qwen Model Studio returned invalid audio data";
+                let message = "Qwen returned invalid audio data";
                 let mut guard = guard;
                 guard.fail(message);
                 return error(&guard.state, StatusCode::BAD_GATEWAY, message);
@@ -1876,8 +1864,7 @@ where
         return speech_bytes_response(bytes, guard, usage, audio_format, stream_format);
     }
     let Some(audio_url) = result.pointer("/output/audio/url").and_then(Value::as_str) else {
-        let message =
-            "Qwen Model Studio speech response did not contain audio data or a download URL";
+        let message = "Qwen speech response did not contain audio data or a download URL";
         let mut guard = guard;
         guard.fail(message);
         return error(&guard.state, StatusCode::BAD_GATEWAY, message);
@@ -1893,7 +1880,7 @@ where
     let download = match download_audio_url(audio_url).await {
         Ok(response) => response,
         Err(_) => {
-            let message = "Qwen Model Studio audio download failed";
+            let message = "Qwen audio download failed";
             let mut guard = guard;
             guard.fail(message);
             return error(&guard.state, StatusCode::BAD_GATEWAY, message);
@@ -1968,7 +1955,7 @@ fn speech_binary_response(
                 }
                 Ok(chunk) => yield Ok::<Bytes, io::Error>(chunk),
                 Err(_) => {
-                    guard.fail("Qwen Model Studio speech stream failed");
+                    guard.fail("Qwen speech stream failed");
                     yield Err::<Bytes, io::Error>(io::Error::other("speech stream failed"));
                     return;
                 }
@@ -1989,8 +1976,7 @@ fn speech_binary_response(
 }
 
 fn validated_audio_url(value: &str) -> Result<reqwest::Url, &'static str> {
-    let url = reqwest::Url::parse(value)
-        .map_err(|_| "Qwen Model Studio returned an invalid audio URL")?;
+    let url = reqwest::Url::parse(value).map_err(|_| "Qwen returned an invalid audio URL")?;
     let host = url.host_str().unwrap_or_default();
     let private_ip = parse_ip_host(host).is_some_and(|address| !is_public_unicast_ip(address));
     if url.scheme() != "https"
@@ -2003,7 +1989,7 @@ fn validated_audio_url(value: &str) -> Result<reqwest::Url, &'static str> {
         || host.ends_with(".localhost")
         || private_ip
     {
-        return Err("Qwen Model Studio returned an unsafe audio URL");
+        return Err("Qwen returned an unsafe audio URL");
     }
     Ok(url)
 }
@@ -2059,17 +2045,15 @@ async fn download_public_audio_url(
     const MAX_REDIRECTS: usize = 5;
     for redirects in 0..=MAX_REDIRECTS {
         url = validated_audio_url(url.as_str())?;
-        let host = url
-            .host_str()
-            .ok_or("Qwen Model Studio returned an invalid audio URL")?;
+        let host = url.host_str().ok_or("Qwen returned an invalid audio URL")?;
         let port = url
             .port_or_known_default()
-            .ok_or("Qwen Model Studio returned an invalid audio URL")?;
+            .ok_or("Qwen returned an invalid audio URL")?;
         let addresses = match parse_ip_host(host) {
             Some(address) => vec![SocketAddr::new(address, port)],
             None => tokio::net::lookup_host((host, port))
                 .await
-                .map_err(|_| "Qwen Model Studio audio download failed")?
+                .map_err(|_| "Qwen audio download failed")?
                 .collect::<Vec<_>>(),
         };
         if addresses.is_empty()
@@ -2077,7 +2061,7 @@ async fn download_public_audio_url(
                 .iter()
                 .any(|addr| !is_public_unicast_ip(addr.ip()))
         {
-            return Err("Qwen Model Studio returned an unsafe audio URL");
+            return Err("Qwen returned an unsafe audio URL");
         }
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -2089,30 +2073,30 @@ async fn download_public_audio_url(
             .no_proxy()
             .resolve_to_addrs(host, &addresses)
             .build()
-            .map_err(|_| "Qwen Model Studio audio download failed")?;
+            .map_err(|_| "Qwen audio download failed")?;
         let response = client
             .get(url.clone())
             .send()
             .await
-            .map_err(|_| "Qwen Model Studio audio download failed")?;
+            .map_err(|_| "Qwen audio download failed")?;
         if response.status().is_redirection() {
             if redirects == MAX_REDIRECTS {
-                return Err("Qwen Model Studio audio download exceeded redirect limit");
+                return Err("Qwen audio download exceeded redirect limit");
             }
             let location = response
                 .headers()
                 .get(header::LOCATION)
                 .and_then(|value| value.to_str().ok())
-                .ok_or("Qwen Model Studio audio download redirect was invalid")?;
+                .ok_or("Qwen audio download redirect was invalid")?;
             url = validate_audio_redirect(&url, location)?;
             continue;
         }
         if !response.status().is_success() {
-            return Err("Qwen Model Studio audio download failed");
+            return Err("Qwen audio download failed");
         }
         return Ok(response);
     }
-    Err("Qwen Model Studio audio download exceeded redirect limit")
+    Err("Qwen audio download exceeded redirect limit")
 }
 
 fn validate_audio_redirect(
@@ -2121,7 +2105,7 @@ fn validate_audio_redirect(
 ) -> Result<reqwest::Url, &'static str> {
     let next = current
         .join(location)
-        .map_err(|_| "Qwen Model Studio audio download redirect was invalid")?;
+        .map_err(|_| "Qwen audio download redirect was invalid")?;
     validated_audio_url(next.as_str())
 }
 
@@ -2180,7 +2164,7 @@ fn stream_download_response(
             match stream.next().await {
                 Some(Ok(chunk)) => yield Ok::<Bytes, io::Error>(chunk),
                 Some(Err(_)) => {
-                    guard.fail("Qwen Model Studio audio download failed");
+                    guard.fail("Qwen audio download failed");
                     yield Err::<Bytes, io::Error>(io::Error::other("audio download failed"));
                     break;
                 }
@@ -2214,7 +2198,7 @@ fn stream_download_sse_response(
                     yield Ok::<Bytes, io::Error>(sse_message("audio.speech.delta", &json!({"type":"audio.speech.delta","delta":delta})));
                 }
                 Some(Err(_)) => {
-                    guard.fail("Qwen Model Studio audio download failed");
+                    guard.fail("Qwen audio download failed");
                     yield Err::<Bytes, io::Error>(io::Error::other("audio download failed"));
                     break;
                 }
@@ -2262,7 +2246,7 @@ fn speech_sse_response(
             match chunk {
                 Ok(chunk) => pending.extend_from_slice(&chunk),
                 Err(_) => {
-                    guard.fail("Qwen Model Studio speech stream failed");
+                    guard.fail("Qwen speech stream failed");
                     failed = true;
                     yield Err::<Bytes, io::Error>(io::Error::other("speech stream failed"));
                     break;
@@ -2273,9 +2257,9 @@ fn speech_sse_response(
                     Ok(Some(value)) => value,
                     Ok(None) => continue,
                     Err(()) => {
-                        guard.fail("Qwen Model Studio speech stream returned an error");
+                        guard.fail("Qwen speech stream returned an error");
                         failed = true;
-                        yield Ok::<Bytes, io::Error>(sse_message("error", &json!({"type":"error","error":{"message":"Qwen Model Studio speech generation failed"}})));
+                        yield Ok::<Bytes, io::Error>(sse_message("error", &json!({"type":"error","error":{"message":"Qwen speech generation failed"}})));
                         break;
                     }
                 };
@@ -2288,7 +2272,7 @@ fn speech_sse_response(
                     match base64::Engine::decode(&base64::engine::general_purpose::STANDARD, audio_data) {
                         Ok(bytes) => yield Ok::<Bytes, io::Error>(Bytes::from(bytes)),
                         Err(_) => {
-                            guard.fail("Qwen Model Studio returned invalid audio data");
+                            guard.fail("Qwen returned invalid audio data");
                             failed = true;
                             yield Err::<Bytes, io::Error>(io::Error::other("invalid audio data"));
                             break;
@@ -2305,9 +2289,9 @@ fn speech_sse_response(
                     Ok(Some(value)) => value,
                     Ok(None) => continue,
                     Err(()) => {
-                        guard.fail("Qwen Model Studio speech stream returned an error");
+                        guard.fail("Qwen speech stream returned an error");
                         failed = true;
-                        yield Ok::<Bytes, io::Error>(sse_message("error", &json!({"type":"error","error":{"message":"Qwen Model Studio speech generation failed"}})));
+                        yield Ok::<Bytes, io::Error>(sse_message("error", &json!({"type":"error","error":{"message":"Qwen speech generation failed"}})));
                         break;
                     }
                 };
@@ -2320,7 +2304,7 @@ fn speech_sse_response(
                     match base64::Engine::decode(&base64::engine::general_purpose::STANDARD, audio_data) {
                         Ok(bytes) => yield Ok::<Bytes, io::Error>(Bytes::from(bytes)),
                         Err(_) => {
-                            guard.fail("Qwen Model Studio returned invalid audio data");
+                            guard.fail("Qwen returned invalid audio data");
                             failed = true;
                             yield Err::<Bytes, io::Error>(io::Error::other("invalid audio data"));
                             break;
@@ -2330,10 +2314,10 @@ fn speech_sse_response(
             }
         }
         if !failed && !saw_audio {
-            guard.fail("Qwen Model Studio speech stream returned no audio");
+            guard.fail("Qwen speech stream returned no audio");
             failed = true;
             if stream_format == "sse" {
-                yield Ok::<Bytes, io::Error>(sse_message("error", &json!({"type":"error","error":{"message":"Qwen Model Studio speech generation failed"}})));
+                yield Ok::<Bytes, io::Error>(sse_message("error", &json!({"type":"error","error":{"message":"Qwen speech generation failed"}})));
             } else {
                 yield Err::<Bytes, io::Error>(io::Error::other("speech stream returned no audio"));
             }
@@ -2429,7 +2413,7 @@ impl Drop for UsageGuard {
             crate::record_request_error_with_health(
                 &self.state,
                 &self.context,
-                "Qwen Model Studio audio stream was cancelled before completion",
+                "Qwen audio stream was cancelled before completion",
                 false,
             );
             self.settled = true;
@@ -2464,7 +2448,7 @@ mod tests {
             ))),
             Some(AxumMessage::Close(Some(frame)))
                 if frame.code == 4000
-                    && frame.reason == "Qwen Model Studio realtime session closed"
+                    && frame.reason == "Qwen realtime session closed"
         ));
     }
 
@@ -2553,6 +2537,41 @@ mod tests {
         };
         assert!(qwen_endpoint(&generic, "audio/tts/SpeechSynthesizer").is_err());
         assert!(qwen_realtime_url(&generic, "qwen-audio-3.0-realtime-plus").is_err());
+    }
+
+    #[test]
+    fn ac_022_token_plan_audio_routes_use_provider_media_origin() {
+        let account = CompatibleAccount {
+            service: Service::QwenTokenPlan,
+            api_key: "selected-token-plan-key".into(),
+            base_url: Some("https://token-plan.maas.qwencloudapi.com/compatible-mode/v1".into()),
+            anthropic_base_url: Some(
+                "https://token-plan.maas.qwencloudapi.com/apps/anthropic".into(),
+            ),
+            ..Default::default()
+        };
+        assert_eq!(
+            qwen_endpoint(&account, "audio/tts/SpeechSynthesizer").unwrap(),
+            "https://token-plan.maas.qwencloudapi.com/api/v1/services/audio/tts/SpeechSynthesizer"
+        );
+        assert_eq!(
+            qwen_endpoint(&account, "aigc/multimodal-generation/generation").unwrap(),
+            "https://token-plan.maas.qwencloudapi.com/api/v1/services/aigc/multimodal-generation/generation"
+        );
+        assert_eq!(
+            qwen_realtime_url(&account, "qwen-audio-3.0-realtime-plus")
+                .unwrap()
+                .as_str(),
+            "wss://token-plan.maas.qwencloudapi.com/api-ws/v1/realtime?model=qwen-audio-3.0-realtime-plus"
+        );
+        assert_eq!(
+            account.base_url.as_deref(),
+            Some("https://token-plan.maas.qwencloudapi.com/compatible-mode/v1")
+        );
+        assert_eq!(
+            account.anthropic_base_url.as_deref(),
+            Some("https://token-plan.maas.qwencloudapi.com/apps/anthropic")
+        );
     }
 
     #[test]

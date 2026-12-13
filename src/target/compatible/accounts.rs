@@ -100,6 +100,25 @@ impl Service {
         }
         Ok(value.trim_end_matches('/').to_string())
     }
+
+    pub fn token_plan_media_base_url(value: &str) -> Result<String, &'static str> {
+        let url = url::Url::parse(value).map_err(|_| "Enter a valid Qwen Token Plan API URL")?;
+        let official_host = url
+            .host_str()
+            .is_some_and(|host| host.eq_ignore_ascii_case("token-plan.maas.qwencloudapi.com"));
+        let official_url =
+            url.scheme() == "https" && official_host && url.port_or_known_default() == Some(443);
+        if !official_url
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || !matches!(url.path(), "/compatible-mode/v1" | "/compatible-mode/v1/")
+        {
+            return Err("Qwen Token Plan media requires its compatible-mode API URL");
+        }
+        Ok(url.origin().ascii_serialization())
+    }
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,14 +145,22 @@ pub struct CompatibleAccount {
 }
 
 impl CompatibleAccount {
-    fn model_studio_account_is_usable(&self) -> bool {
-        self.service == Service::QwenModelStudio
-            && !self.api_key.trim().is_empty()
-            && self.anthropic_base_url.is_none()
-            && self
+    pub fn qwen_media_origin(&self) -> Option<String> {
+        match self.service {
+            Service::QwenModelStudio if self.anthropic_base_url.is_none() => self
                 .base_url
                 .as_deref()
-                .is_some_and(|origin| Service::model_studio_base_url(origin).is_ok())
+                .and_then(|base| Service::model_studio_base_url(base).ok()),
+            Service::QwenTokenPlan => self
+                .base_url
+                .as_deref()
+                .and_then(|base| Service::token_plan_media_base_url(base).ok()),
+            _ => None,
+        }
+    }
+
+    fn qwen_media_account_is_usable(&self) -> bool {
+        !self.api_key.trim().is_empty() && self.qwen_media_origin().is_some()
     }
 }
 
@@ -179,7 +206,7 @@ pub fn load_accounts(cfg: &crate::Config, disabled: &HashSet<String>) -> Vec<Com
                 return None;
             }
             if account.service == Service::QwenModelStudio
-                && !account.model_studio_account_is_usable()
+                && !account.qwen_media_account_is_usable()
             {
                 return None;
             }
@@ -243,7 +270,7 @@ pub fn candidate_accounts(state: &crate::AppState, model: &str) -> Vec<Compatibl
         .collect()
 }
 
-pub fn candidate_qwen_model_studio_accounts(
+pub fn candidate_qwen_media_accounts(
     state: &crate::AppState,
     model: &str,
 ) -> Vec<CompatibleAccount> {
@@ -253,7 +280,7 @@ pub fn candidate_qwen_model_studio_accounts(
         .unwrap()
         .iter()
         .filter(|account| {
-            account.model_studio_account_is_usable() && account.models.iter().any(|id| id == model)
+            account.qwen_media_account_is_usable() && account.models.iter().any(|id| id == model)
         })
         .cloned()
         .collect();
@@ -295,7 +322,8 @@ pub fn has_qwen_model_studio_account(state: &crate::AppState, model: &str) -> bo
         .iter()
         .any(|account| {
             account.enabled
-                && account.model_studio_account_is_usable()
+                && account.service == Service::QwenModelStudio
+                && account.qwen_media_account_is_usable()
                 && account.models.iter().any(|id| id == model)
         })
 }
@@ -309,18 +337,18 @@ pub fn model_entries(state: &crate::AppState) -> Vec<serde_json::Value> {
         .flat_map(|a| a.models.iter())
         .filter(|id| seen.insert((*id).clone()))
         .map(|id| {
-            let supports = |predicate: fn(&str) -> bool| {
+            let supports_audio = |endpoint: &str| {
                 accounts.iter().any(|account| {
                     account.enabled
-                        && account.model_studio_account_is_usable()
+                        && account.qwen_media_account_is_usable()
                         && account.models.iter().any(|model| model == id)
-                        && predicate(id)
+                        && supports_audio_endpoint(account.service, id, endpoint)
                 })
             };
             let supports_media = |endpoint: &str| {
                 accounts.iter().any(|account| {
                     account.enabled
-                        && account.model_studio_account_is_usable()
+                        && account.qwen_media_account_is_usable()
                         && account.models.iter().any(|model| model == id)
                         && supports_media_endpoint(account.service, id, endpoint)
                 })
@@ -329,9 +357,9 @@ pub fn model_entries(state: &crate::AppState) -> Vec<serde_json::Value> {
                 "id":format!("cmp:{id}"),"object":"model","created":0,
                 "owned_by":"compatible","provider_prefix":"cmp","upstream_model":id,
                 "endpoint_support": {
-                    "audio/transcriptions": supports(is_asr_model),
-                    "audio/speech": supports(is_tts_model),
-                    "realtime": supports(is_realtime_model),
+                    "audio/transcriptions": supports_audio("audio/transcriptions"),
+                    "audio/speech": supports_audio("audio/speech"),
+                    "realtime": supports_audio("realtime"),
                     "images/generations": supports_media("images/generations"),
                     "videos/generations": supports_media("videos/generations"),
                     "videos/{task_id}": supports_media("videos/{task_id}")
@@ -342,13 +370,17 @@ pub fn model_entries(state: &crate::AppState) -> Vec<serde_json::Value> {
 }
 
 pub fn supports_audio_endpoint(service: Service, model: &str, endpoint: &str) -> bool {
-    service == Service::QwenModelStudio
+    matches!(service, Service::QwenTokenPlan | Service::QwenModelStudio)
         && match endpoint {
             "audio/transcriptions" => is_asr_model(model),
             "audio/speech" => is_tts_model(model),
             "realtime" => is_realtime_model(model),
             _ => false,
         }
+}
+
+pub fn supports_qwen_audio_endpoint(model: &str, endpoint: &str) -> bool {
+    supports_audio_endpoint(Service::QwenTokenPlan, model, endpoint)
 }
 
 fn is_asr_model(model: &str) -> bool {
@@ -364,7 +396,7 @@ fn is_realtime_model(model: &str) -> bool {
 }
 
 pub fn supports_media_endpoint(service: Service, model: &str, endpoint: &str) -> bool {
-    service == Service::QwenModelStudio
+    matches!(service, Service::QwenTokenPlan | Service::QwenModelStudio)
         && match endpoint {
             "images/generations" => matches!(
                 model,
@@ -373,6 +405,10 @@ pub fn supports_media_endpoint(service: Service, model: &str, endpoint: &str) ->
             "videos/generations" | "videos/{task_id}" => model == "wan3.0-video",
             _ => false,
         }
+}
+
+pub fn supports_qwen_media_endpoint(model: &str, endpoint: &str) -> bool {
+    supports_media_endpoint(Service::QwenTokenPlan, model, endpoint)
 }
 
 #[cfg(test)]
@@ -467,6 +503,11 @@ mod tests {
                 model,
                 endpoint
             ));
+            assert!(supports_audio_endpoint(
+                Service::QwenTokenPlan,
+                model,
+                endpoint
+            ));
             assert!(!supports_audio_endpoint(Service::Custom, model, endpoint));
             assert!(!supports_audio_endpoint(Service::QwenPayg, model, endpoint));
         }
@@ -484,6 +525,11 @@ mod tests {
                 !supports_audio_endpoint(Service::QwenModelStudio, model, endpoint),
                 "{model} must not implicitly gain {endpoint} support"
             );
+            assert!(!supports_audio_endpoint(
+                Service::QwenTokenPlan,
+                model,
+                endpoint
+            ));
         }
     }
 
@@ -536,12 +582,17 @@ mod tests {
                     "videos/generations" | "videos/{task_id}" => model == "wan3.0-video",
                     _ => false,
                 };
-                let actual = if endpoint.starts_with("audio/") || endpoint == "realtime" {
-                    supports_audio_endpoint(Service::QwenModelStudio, model, endpoint)
-                } else {
-                    supports_media_endpoint(Service::QwenModelStudio, model, endpoint)
-                };
-                assert_eq!(actual, expected, "cmp:{model} on {endpoint}");
+                for service in [Service::QwenTokenPlan, Service::QwenModelStudio] {
+                    let actual = if endpoint.starts_with("audio/") || endpoint == "realtime" {
+                        supports_audio_endpoint(service, model, endpoint)
+                    } else {
+                        supports_media_endpoint(service, model, endpoint)
+                    };
+                    assert_eq!(
+                        actual, expected,
+                        "cmp:{model} on {endpoint} for {service:?}"
+                    );
+                }
                 assert!(!supports_media_endpoint(Service::Custom, model, endpoint));
                 assert!(!supports_media_endpoint(Service::QwenPayg, model, endpoint));
             }
@@ -621,6 +672,146 @@ mod tests {
         assert_eq!(qwen[0]["endpoint_support"]["images/generations"], false);
         assert_eq!(qwen[0]["endpoint_support"]["videos/generations"], false);
         assert_eq!(qwen[0]["endpoint_support"]["videos/{task_id}"], false);
+    }
+
+    #[test]
+    fn ac_021_token_plan_catalog_advertises_exact_media_capabilities() {
+        let state = crate::test_app_state();
+        *state.compatible_accounts.lock().unwrap() = vec![CompatibleAccount {
+            service: Service::QwenTokenPlan,
+            account_id: "qwen-token-plan-media".into(),
+            label: "Qwen Token Plan".into(),
+            api_key: "qwen-token-plan-secret".into(),
+            base_url: Some("https://token-plan.maas.qwencloudapi.com/compatible-mode/v1".into()),
+            anthropic_base_url: Some(
+                "https://token-plan.maas.qwencloudapi.com/apps/anthropic".into(),
+            ),
+            models: vec![
+                "qwen-audio-3.0-asr-flash".into(),
+                "qwen-audio-3.0-tts-plus".into(),
+                "qwen-audio-3.0-realtime-plus".into(),
+                "qwen-image-3.0-pro".into(),
+                "wan2.7-image".into(),
+                "wan2.7-image-pro".into(),
+                "wan3.0-video".into(),
+                "qwen3.8-max".into(),
+            ],
+            enabled: true,
+            ..Default::default()
+        }];
+
+        let entries = model_entries(&state);
+        let support = |model: &str| {
+            entries
+                .iter()
+                .find(|entry| entry["upstream_model"] == model)
+                .unwrap_or_else(|| panic!("missing cmp:{model}"))["endpoint_support"]
+                .clone()
+        };
+        assert_eq!(
+            support("qwen-audio-3.0-asr-flash")["audio/transcriptions"],
+            true
+        );
+        assert_eq!(support("qwen-audio-3.0-asr-flash")["audio/speech"], false);
+        assert_eq!(support("qwen-audio-3.0-tts-plus")["audio/speech"], true);
+        assert_eq!(support("qwen-audio-3.0-realtime-plus")["realtime"], true);
+        assert_eq!(support("qwen-image-3.0-pro")["images/generations"], true);
+        assert_eq!(support("wan2.7-image")["images/generations"], true);
+        assert_eq!(support("wan2.7-image-pro")["images/generations"], true);
+        assert_eq!(support("wan3.0-video")["videos/generations"], true);
+        assert_eq!(support("wan3.0-video")["videos/{task_id}"], true);
+        assert_eq!(support("qwen3.8-max")["audio/transcriptions"], false);
+        assert_eq!(support("qwen3.8-max")["images/generations"], false);
+
+        assert_eq!(
+            candidate_qwen_media_accounts(&state, "qwen-audio-3.0-tts-plus").len(),
+            1
+        );
+    }
+
+    #[test]
+    fn ac_024_media_origin_rejects_unsupported_services_and_hosts() {
+        let valid_url = "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1";
+        for account in [
+            CompatibleAccount {
+                service: Service::Custom,
+                api_key: "key".into(),
+                base_url: Some(valid_url.into()),
+                ..Default::default()
+            },
+            CompatibleAccount {
+                service: Service::QwenPayg,
+                api_key: "key".into(),
+                base_url: Some(valid_url.into()),
+                ..Default::default()
+            },
+            CompatibleAccount {
+                service: Service::QwenTokenPlan,
+                api_key: "key".into(),
+                base_url: Some(
+                    "https://token-plan.maas.qwencloudapi.com.example.org/compatible-mode/v1"
+                        .into(),
+                ),
+                ..Default::default()
+            },
+            CompatibleAccount {
+                service: Service::QwenTokenPlan,
+                api_key: "key".into(),
+                base_url: Some("https://token-plan.maas.qwencloudapi.com/v1".into()),
+                ..Default::default()
+            },
+            CompatibleAccount {
+                service: Service::QwenTokenPlan,
+                api_key: "key".into(),
+                base_url: Some("http://token-plan.maas.qwencloudapi.com/compatible-mode/v1".into()),
+                ..Default::default()
+            },
+            CompatibleAccount {
+                service: Service::QwenTokenPlan,
+                api_key: "key".into(),
+                base_url: Some(
+                    "https://token-plan.maas.qwencloudapi.com:8443/compatible-mode/v1".into(),
+                ),
+                ..Default::default()
+            },
+            CompatibleAccount {
+                service: Service::QwenTokenPlan,
+                api_key: "key".into(),
+                base_url: Some(
+                    "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1?region=elsewhere"
+                        .into(),
+                ),
+                ..Default::default()
+            },
+        ] {
+            assert!(account.qwen_media_origin().is_none());
+            assert!(!account.qwen_media_account_is_usable());
+        }
+    }
+
+    #[test]
+    fn ac_025_token_plan_media_origin_does_not_rewrite_chat_urls() {
+        let account = CompatibleAccount {
+            service: Service::QwenTokenPlan,
+            base_url: Some("https://token-plan.maas.qwencloudapi.com/compatible-mode/v1".into()),
+            anthropic_base_url: Some(
+                "https://token-plan.maas.qwencloudapi.com/apps/anthropic".into(),
+            ),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            account.qwen_media_origin().as_deref(),
+            Some("https://token-plan.maas.qwencloudapi.com")
+        );
+        assert_eq!(
+            account.base_url.as_deref(),
+            Some("https://token-plan.maas.qwencloudapi.com/compatible-mode/v1")
+        );
+        assert_eq!(
+            account.anthropic_base_url.as_deref(),
+            Some("https://token-plan.maas.qwencloudapi.com/apps/anthropic")
+        );
     }
 
     #[test]

@@ -87,8 +87,8 @@ Credit details appear on web account cards, TUI account details, and animated ac
 
 The console endpoints are private provider APIs and may change. Endpoint and plan behavior are described in Qwen Cloud's [Token Plan documentation](https://docs.qwencloud.com/token-plan/personal/token-plan-personal-overview) and [CLI authentication documentation](https://docs.qwencloud.com/api-reference/preparation/cli).
 
-## Qwen Model Studio
+## Qwen media models
 
-Qwen Model Studio is a separate Compatible account type for the implemented Qwen audio, image, and video endpoints. In the web dashboard choose **Qwen Model Studio**; in the TUI choose **13 / Qwen Model Studio**. Configure the workspace origin, API key, and upstream model IDs manually. Use the `cmp:` prefix in client requests. This account type does not provide generic Chat Completions or Anthropic Messages support, and model listing does not imply support on every route.
+Qwen Token Plan and Qwen Model Studio Compatible accounts can use the implemented Qwen audio, image, and video endpoints. Token Plan keeps its existing compatible-mode and Anthropic URLs; media calls use Qwen's root-level service routes. Model Studio uses its configured workspace origin. Use the `cmp:` prefix in client requests. Generic Compatible and Pay-as-you-go accounts cannot use these Qwen-only media routes, and model listing does not imply support on every route.
 
-See [Qwen Model Studio Audio](qwen-model-studio-audio.md) for ASR/TTS/realtime behavior and [Qwen Model Studio Images and Video](qwen-model-studio-media.md) for image/video behavior, workspace setup, endpoint capability metadata, API-key accounting, URL safety, and official Alibaba API references.
+See [Qwen Audio](qwen-model-studio-audio.md) for ASR/TTS/realtime behavior and [Qwen Images and Video](qwen-model-studio-media.md) for image/video behavior, endpoint capability metadata, API-key accounting, URL safety, and official Alibaba API references.
