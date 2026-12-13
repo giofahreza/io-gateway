@@ -152,30 +152,23 @@ pub fn openai_error_body(message: &str, kind: &str, code: Option<&str>) -> Bytes
     Bytes::from(serde_json::to_vec(&body).unwrap_or_default())
 }
 
-pub fn upstream_error_to_openai(status: StatusCode, body: &Bytes) -> Bytes {
-    let parsed: serde_json::Value = match serde_json::from_slice(body) {
-        Ok(v) => v,
-        Err(_) => {
-            return openai_error_body(
-                "Upstream request failed",
-                status_to_error_type(status),
-                status_to_error_code(status),
-            );
-        }
-    };
-
-    if parsed.get("error").is_some() {
-        return Bytes::from(serde_json::to_vec(&parsed).unwrap_or_default());
+pub(crate) fn safe_upstream_error_message(status: StatusCode) -> &'static str {
+    if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+        "Upstream authentication failed"
+    } else if status == StatusCode::TOO_MANY_REQUESTS {
+        "Upstream rate limit exceeded"
+    } else if status == StatusCode::PAYMENT_REQUIRED {
+        "Upstream billing limit reached"
+    } else if status.is_client_error() {
+        "Upstream rejected the request"
+    } else {
+        "Upstream request failed"
     }
+}
 
-    let message = parsed
-        .get("detail")
-        .or_else(|| parsed.get("message"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("Upstream request failed");
-
+pub fn upstream_error_to_openai(status: StatusCode, _body: &Bytes) -> Bytes {
     openai_error_body(
-        message,
+        safe_upstream_error_message(status),
         status_to_error_type(status),
         status_to_error_code(status),
     )
@@ -215,5 +208,31 @@ pub(crate) fn status_to_error_code(status: StatusCode) -> Option<&'static str> {
         Some("invalid_api_key")
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod upstream_error_tests {
+    use super::upstream_error_to_openai;
+    use axum::http::StatusCode;
+    use bytes::Bytes;
+
+    #[test]
+    fn ac_011_upstream_error_body_is_bounded_and_does_not_echo_provider_content() {
+        let provider_body = Bytes::from_static(
+            br#"{"error":{"message":"token sk-private-test-key at https://private.example/?audio=secret","code":"private-code"}}"#,
+        );
+        let translated = upstream_error_to_openai(StatusCode::BAD_REQUEST, &provider_body);
+        let translated_text = std::str::from_utf8(&translated).unwrap();
+        assert!(translated_text.len() <= 256);
+        for secret in [
+            "sk-private-test-key",
+            "private.example",
+            "secret",
+            "private-code",
+        ] {
+            assert!(!translated_text.contains(secret));
+        }
+        assert!(translated_text.contains("Upstream rejected the request"));
     }
 }

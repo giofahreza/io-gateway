@@ -42,7 +42,7 @@ pub async fn get_quota_summaries(state: &crate::AppState) -> Vec<Value> {
         .connect_timeout(Duration::from_secs(5))
         .build();
     let mut results = Vec::new();
-    for account in accounts.iter().filter(|a| a.service != Service::Custom) {
+    for account in accounts.iter().filter(|a| a.service.is_qwen_cloud()) {
         if let Some(value) = cached.iter().find(|value| {
             value["account_id"] == account.account_id
                 && value["service"] == json!(account.service)

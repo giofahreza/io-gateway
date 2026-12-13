@@ -6,18 +6,28 @@ use axum::{
 };
 use bytes::Bytes;
 use futures_util::StreamExt;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const DEFAULT_BASE_URL: &str = "https://api.x.ai/v1";
+const VIDEO_TASK_BINDING_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const MAX_UPSTREAM_ERROR_SAMPLE_BYTES: usize = 8 * 1024;
 
 const MODEL_FALLBACKS: &[(&str, &str)] = &[
+    ("grok-4.7", "Grok 4.7"),
     ("grok-4.3", "Grok 4.3"),
     ("grok-4.1", "Grok 4.1"),
     ("grok-3", "Grok 3"),
-    ("grok-imagine-image-quality", "Grok Imagine Image (Quality)"),
-    ("grok-imagine-image", "Grok Imagine Image"),
-    ("grok-imagine-video", "Grok Imagine Video"),
+    ("grok-imagine-image-2.0", "Grok Imagine Image 2.0"),
+    ("grok-imagine-video-1.5", "Grok Imagine Video 1.5"),
+    ("grok-imagine-video-1.5-lite", "Grok Imagine Video 1.5 Lite"),
 ];
+
+#[derive(Clone)]
+pub(crate) struct VideoTaskBinding {
+    account_key: String,
+    model: String,
+    created_at: Instant,
+}
 
 pub async fn models(State(state): State<crate::AppState>, headers: HeaderMap) -> impl IntoResponse {
     if !crate::check_api_key(&state, &headers) {
@@ -41,6 +51,7 @@ pub async fn models(State(state): State<crate::AppState>, headers: HeaderMap) ->
                 .models
                 .iter()
                 .map(|model| {
+                    let (supports_images, supports_video) = media_endpoint_support(&model.model_id);
                     serde_json::json!({
                         "id": model.model_id,
                         "object": "model",
@@ -49,7 +60,12 @@ pub async fn models(State(state): State<crate::AppState>, headers: HeaderMap) ->
                         "display_name": if model.display_name.is_empty() { model.model_id.as_str() } else { model.display_name.as_str() },
                         "aliases": model.aliases,
                         "context_window": model.context_window,
-                        "capabilities": ["chat", "text", "images", "video"]
+                        "capabilities": model_capabilities(&model.model_id),
+                        "endpoint_support": {
+                            "images/generations": supports_images,
+                            "videos/generations": supports_video,
+                            "videos/{task_id}": supports_video
+                        }
                     })
                 })
                 .collect()
@@ -543,6 +559,119 @@ pub async fn video_generations(
     proxy_simple(&state, &headers, &body, "videos/generations").await
 }
 
+pub async fn video_status(
+    State(state): State<crate::AppState>,
+    headers: HeaderMap,
+    task_id: &str,
+) -> axum::response::Response {
+    if !crate::check_api_key(&state, &headers) {
+        crate::release_api_key_budget_before_dispatch(&state);
+        return grok_media_error(StatusCode::UNAUTHORIZED, "Invalid proxy API key");
+    }
+    if !is_safe_video_request_id(task_id) {
+        return grok_media_error(StatusCode::BAD_REQUEST, "invalid Grok video request id");
+    }
+
+    let binding = state.grok_video_tasks.lock().unwrap().get(task_id).cloned();
+    let accounts = grok_accounts_for_video_task(&state, binding.as_ref());
+    if accounts.is_empty() {
+        return grok_media_error(
+            StatusCode::NOT_FOUND,
+            "Grok video task was not found for an enabled account",
+        );
+    }
+
+    let mut last_not_found = false;
+    for account in accounts {
+        let base = account
+            .api_base_url
+            .as_deref()
+            .unwrap_or(DEFAULT_BASE_URL)
+            .trim_end_matches('/');
+        let url = format!("{}/videos/{}", base, task_id);
+        let response = match state
+            .client
+            .get(&url)
+            .header(
+                "Authorization",
+                format!("{} {}", account.token_type, account.access_token),
+            )
+            .header("Accept", "application/json")
+            .timeout(Duration::from_secs(60))
+            .send()
+            .await
+        {
+            Ok(response) => response,
+            Err(_) => {
+                return grok_media_error(
+                    StatusCode::BAD_GATEWAY,
+                    crate::source::v1::response::safe_upstream_error_message(
+                        StatusCode::BAD_GATEWAY,
+                    ),
+                );
+            }
+        };
+        let status = response.status();
+        if !status.is_success() {
+            if binding.is_none() && matches!(status, StatusCode::NOT_FOUND | StatusCode::FORBIDDEN)
+            {
+                last_not_found = true;
+                continue;
+            }
+            return (
+                status,
+                [("Content-Type", "application/json")],
+                crate::source::v1::response::upstream_error_to_openai(status, &Bytes::new()),
+            )
+                .into_response();
+        }
+        let bytes = match response.bytes().await {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                return grok_media_error(
+                    StatusCode::BAD_GATEWAY,
+                    crate::source::v1::response::safe_upstream_error_message(
+                        StatusCode::BAD_GATEWAY,
+                    ),
+                );
+            }
+        };
+        let value: serde_json::Value = match serde_json::from_slice(&bytes) {
+            Ok(value) => value,
+            Err(err) => {
+                return grok_media_error(
+                    StatusCode::BAD_GATEWAY,
+                    &format!("invalid Grok video status response: {}", err),
+                )
+            }
+        };
+        if grok_media_provider_error(&value) {
+            return grok_media_error(StatusCode::BAD_GATEWAY, "Grok video status request failed");
+        }
+        return match translate_grok_video_status(
+            value,
+            task_id,
+            binding.as_ref().map(|binding| binding.model.as_str()),
+        ) {
+            Ok(value) => axum::Json(value).into_response(),
+            Err(message) => grok_media_error(StatusCode::BAD_GATEWAY, &message),
+        };
+    }
+
+    if last_not_found {
+        return (
+            StatusCode::NOT_FOUND,
+            [("Content-Type", "application/json")],
+            crate::source::v1::response::upstream_error_to_openai(
+                StatusCode::NOT_FOUND,
+                &Bytes::new(),
+            ),
+        )
+            .into_response();
+    }
+    grok_media_error(StatusCode::NOT_FOUND, "Grok video task was not found")
+}
+
 async fn proxy_simple(
     state: &crate::AppState,
     headers: &HeaderMap,
@@ -583,6 +712,29 @@ async fn proxy_simple(
     let model = parsed_body
         .as_ref()
         .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(str::to_string));
+    let media_model = model.as_deref().map(str::trim).unwrap_or_default();
+    if media_model.is_empty() {
+        crate::release_api_key_budget_before_dispatch(state);
+        return grok_media_error(
+            StatusCode::BAD_REQUEST,
+            "Grok media requests require a model",
+        );
+    }
+    let model_supported = match upstream_suffix {
+        "images/generations" => supports_image_generation(media_model),
+        "videos/generations" => supports_video_generation(media_model),
+        _ => false,
+    };
+    if !model_supported {
+        crate::release_api_key_budget_before_dispatch(state);
+        return grok_media_error(
+            StatusCode::BAD_REQUEST,
+            &format!(
+                "Grok model '{}' does not support {}",
+                media_model, upstream_suffix
+            ),
+        );
+    }
     let prompt_metrics = parsed_body
         .as_ref()
         .map(crate::prompt_metrics_from_request_value)
@@ -653,12 +805,24 @@ async fn proxy_simple(
                         &rate_limits,
                         "after error",
                     );
-                    let err_body = resp.text().await.unwrap_or_default();
-                    crate::record_grok_error(state, &context, &err_body);
-                    if attempt_idx + 1 < accounts.len()
-                        && crate::should_retry_account_error(status, &err_body)
-                    {
-                        last_error = Some((status, err_body));
+                    let err_body = if matches!(
+                        status,
+                        StatusCode::BAD_REQUEST | StatusCode::PAYMENT_REQUIRED
+                    ) {
+                        tokio::time::timeout(Duration::from_secs(2), bounded_error_sample(resp))
+                            .await
+                            .unwrap_or_default()
+                    } else {
+                        Bytes::new()
+                    };
+                    let retry_message = String::from_utf8_lossy(&err_body);
+                    let retry = attempt_idx + 1 < accounts.len()
+                        && crate::should_retry_account_error(status, &retry_message);
+                    let safe_message =
+                        crate::source::v1::response::safe_upstream_error_message(status);
+                    crate::record_grok_error(state, &context, safe_message);
+                    if retry {
+                        last_error = Some((status, safe_message.to_string()));
                         continue;
                     }
                     let body_bytes = Bytes::from(err_body);
@@ -671,11 +835,13 @@ async fn proxy_simple(
                 }
                 persist_runtime_metadata(state, account, model.as_deref(), &rate_limits, "");
                 let rl_headers = forwarded_ratelimit_headers(resp.headers());
-                let body_bytes = match resp.bytes().await {
+                let mut body_bytes = match resp.bytes().await {
                     Ok(bytes) => bytes,
-                    Err(err) => {
-                        let message = format!("Grok media response body failed: {}", err);
-                        crate::record_grok_error(state, &context, &message);
+                    Err(_) => {
+                        let message = crate::source::v1::response::safe_upstream_error_message(
+                            StatusCode::BAD_GATEWAY,
+                        );
+                        crate::record_grok_error(state, &context, message);
                         return (
                             StatusCode::BAD_GATEWAY,
                             [("Content-Type", "application/json")],
@@ -688,6 +854,25 @@ async fn proxy_simple(
                             .into_response();
                     }
                 };
+                if serde_json::from_slice::<serde_json::Value>(&body_bytes)
+                    .ok()
+                    .as_ref()
+                    .is_some_and(grok_media_provider_error)
+                {
+                    let message = "Grok media generation failed";
+                    crate::record_grok_error(state, &context, message);
+                    return grok_media_error(StatusCode::BAD_GATEWAY, message);
+                }
+                if upstream_suffix == "videos/generations" {
+                    let Some(request_id) = grok_video_request_id(&body_bytes) else {
+                        let message = "Grok video response did not include a valid request_id";
+                        crate::record_grok_error(state, &context, message);
+                        return grok_media_error(StatusCode::BAD_GATEWAY, message);
+                    };
+                    remember_video_task(state, &request_id, account, media_model);
+                    body_bytes =
+                        normalize_video_generation_response(&body_bytes, &request_id, media_model);
+                }
                 if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body_bytes) {
                     let usage = crate::usage_metrics_from_response_value(&value);
                     crate::record_grok_success(state, &context, &usage);
@@ -709,10 +894,12 @@ async fn proxy_simple(
                 }
                 return response;
             }
-            Err(err) => {
-                let message = format!("grok upstream unavailable: {}", err);
-                crate::record_grok_error(state, &context, &message);
-                last_error = Some((StatusCode::BAD_GATEWAY, message));
+            Err(_) => {
+                let message = crate::source::v1::response::safe_upstream_error_message(
+                    StatusCode::BAD_GATEWAY,
+                );
+                crate::record_grok_error(state, &context, message);
+                last_error = Some((StatusCode::BAD_GATEWAY, message.to_string()));
                 if attempt_idx + 1 < accounts.len() {
                     continue;
                 }
@@ -739,6 +926,23 @@ async fn proxy_simple(
         .into_response()
 }
 
+async fn bounded_error_sample(response: reqwest::Response) -> Bytes {
+    let mut stream = response.bytes_stream();
+    let mut sample = Vec::with_capacity(MAX_UPSTREAM_ERROR_SAMPLE_BYTES);
+    while sample.len() < MAX_UPSTREAM_ERROR_SAMPLE_BYTES {
+        let Some(Ok(chunk)) = stream.next().await else {
+            break;
+        };
+        let remaining = MAX_UPSTREAM_ERROR_SAMPLE_BYTES - sample.len();
+        let take = remaining.min(chunk.len());
+        sample.extend_from_slice(&chunk[..take]);
+        if take < chunk.len() {
+            break;
+        }
+    }
+    Bytes::from(sample)
+}
+
 fn rx_stream(
     mut rx: tokio::sync::mpsc::Receiver<Result<Bytes, axum::Error>>,
 ) -> impl futures_util::Stream<Item = Result<Bytes, axum::Error>> {
@@ -753,27 +957,293 @@ fn fallback_models() -> Vec<serde_json::Value> {
     MODEL_FALLBACKS
         .iter()
         .map(|(id, name)| {
+            let (supports_images, supports_video) = media_endpoint_support(id);
             serde_json::json!({
                 "id": id,
                 "object": "model",
                 "created": 0u64,
                 "owned_by": "xai",
                 "display_name": name,
-                "capabilities": ["chat", "text", "images", "video"]
+                "capabilities": model_capabilities(id),
+                "endpoint_support": {
+                    "images/generations": supports_images,
+                    "videos/generations": supports_video,
+                    "videos/{task_id}": supports_video
+                }
             })
         })
         .collect()
 }
 
+fn supports_image_generation(model: &str) -> bool {
+    model == "grok-imagine-image-2.0"
+}
+
+fn supports_video_generation(model: &str) -> bool {
+    matches!(
+        model,
+        "grok-imagine-video-1.5" | "grok-imagine-video-1.5-lite"
+    )
+}
+
+fn grok_media_provider_error(value: &serde_json::Value) -> bool {
+    value.get("error").is_some_and(|error| !error.is_null())
+}
+
+fn media_endpoint_support(model: &str) -> (bool, bool) {
+    (
+        supports_image_generation(model),
+        supports_video_generation(model),
+    )
+}
+
+fn model_capabilities(model: &str) -> &'static [&'static str] {
+    if supports_image_generation(model) {
+        &["images"]
+    } else if supports_video_generation(model) {
+        &["video"]
+    } else {
+        &["chat", "text"]
+    }
+}
+
+fn grok_media_error(status: StatusCode, message: &str) -> axum::response::Response {
+    let error_type = if status == StatusCode::UNAUTHORIZED {
+        "authentication_error"
+    } else if status == StatusCode::TOO_MANY_REQUESTS {
+        "rate_limit_error"
+    } else if status.is_client_error() {
+        "invalid_request_error"
+    } else {
+        "server_error"
+    };
+    (
+        status,
+        [("Content-Type", "application/json")],
+        crate::source::v1::response::openai_error_body(message, error_type, None),
+    )
+        .into_response()
+}
+
+fn grok_video_request_id(body: &[u8]) -> Option<String> {
+    let value = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+    let id = value
+        .get("request_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| is_safe_video_request_id(value))?;
+    Some(id.to_string())
+}
+
+fn is_safe_video_request_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 256
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+}
+
+fn normalize_video_generation_response(body: &[u8], request_id: &str, model: &str) -> Bytes {
+    let mut value =
+        serde_json::from_slice::<serde_json::Value>(body).unwrap_or_else(|_| serde_json::json!({}));
+    let provider_status = value
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("pending")
+        .to_string();
+    value["id"] = serde_json::Value::String(request_id.to_string());
+    value["task_id"] = serde_json::Value::String(request_id.to_string());
+    value["object"] = serde_json::Value::String("video".to_string());
+    value["model"] = serde_json::Value::String(model.to_string());
+    value["provider"] = serde_json::Value::String("grok".to_string());
+    value["provider_status"] = serde_json::Value::String(provider_status);
+    value["status"] = serde_json::Value::String("queued".to_string());
+    value["status_url"] =
+        serde_json::Value::String(format!("/v1/videos/{}?provider=grk", request_id));
+    Bytes::from(serde_json::to_vec(&value).unwrap_or_default())
+}
+
+fn translate_grok_video_status(
+    mut value: serde_json::Value,
+    request_id: &str,
+    bound_model: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    if !value.is_object() {
+        return Err("Grok video status response was not a JSON object".to_string());
+    }
+    let provider_status = value
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("pending")
+        .to_string();
+    let status = match provider_status.as_str() {
+        "done" | "completed" | "succeeded" => "completed",
+        "failed" | "expired" | "cancelled" => "failed",
+        "pending" | "queued" => "queued",
+        "processing" | "running" | "in_progress" => "in_progress",
+        _ => "in_progress",
+    };
+    if status == "failed" {
+        return Ok(serde_json::json!({
+            "id": request_id,
+            "task_id": request_id,
+            "object": "video",
+            "provider": "grok",
+            "model": bound_model,
+            "provider_status": provider_status,
+            "status": status,
+            "status_url": format!("/v1/videos/{}?provider=grk", request_id),
+            "error": "Video generation failed"
+        }));
+    }
+    value["id"] = serde_json::Value::String(request_id.to_string());
+    value["task_id"] = serde_json::Value::String(request_id.to_string());
+    value["object"] = serde_json::Value::String("video".to_string());
+    value["provider"] = serde_json::Value::String("grok".to_string());
+    value["provider_status"] = serde_json::Value::String(provider_status);
+    value["status"] = serde_json::Value::String(status.to_string());
+    value["status_url"] =
+        serde_json::Value::String(format!("/v1/videos/{}?provider=grk", request_id));
+    if let Some(model) = bound_model {
+        value["model"] = serde_json::Value::String(model.to_string());
+    }
+    let video_url = value
+        .pointer("/video/url")
+        .or_else(|| value.get("url"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+    if let Some(url) = video_url {
+        value["url"] = serde_json::Value::String(url.to_string());
+    }
+    Ok(value)
+}
+
+fn remember_video_task(
+    state: &crate::AppState,
+    request_id: &str,
+    account: &super::accounts::GrokAccount,
+    model: &str,
+) {
+    let mut tasks = state.grok_video_tasks.lock().unwrap();
+    tasks.retain(|_, task| task.created_at.elapsed() < VIDEO_TASK_BINDING_TTL);
+    tasks.insert(
+        request_id.to_string(),
+        VideoTaskBinding {
+            account_key: crate::grok_stats_key(account),
+            model: model.to_string(),
+            created_at: Instant::now(),
+        },
+    );
+}
+
+pub(crate) fn has_video_task_binding(state: &crate::AppState, request_id: &str) -> bool {
+    let mut tasks = state.grok_video_tasks.lock().unwrap();
+    tasks.retain(|_, task| task.created_at.elapsed() < VIDEO_TASK_BINDING_TTL);
+    tasks.contains_key(request_id)
+}
+
+fn grok_accounts_for_video_task(
+    state: &crate::AppState,
+    binding: Option<&VideoTaskBinding>,
+) -> Vec<super::accounts::GrokAccount> {
+    if let Some(binding) = binding {
+        return state
+            .grok_accounts
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|account| {
+                account.enabled && crate::grok_stats_key(account) == binding.account_key
+            })
+            .cloned()
+            .into_iter()
+            .collect();
+    }
+    super::accounts::candidate_accounts(state)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{grok_sse_outcome, next_grok_stream_chunk, GrokStreamRead, DEFAULT_BASE_URL};
+    use super::{
+        fallback_models, grok_sse_outcome, media_endpoint_support, next_grok_stream_chunk,
+        supports_image_generation, supports_video_generation, translate_grok_video_status,
+        GrokStreamRead, DEFAULT_BASE_URL,
+    };
     use bytes::Bytes;
 
     #[test]
     fn grok_responses_url_matches_xai_docs() {
         let upstream_url = format!("{}/responses", DEFAULT_BASE_URL.trim_end_matches('/'));
         assert_eq!(upstream_url, "https://api.x.ai/v1/responses");
+    }
+
+    #[test]
+    fn ac_007_grok_catalog_limits_media_capabilities_to_media_models() {
+        assert_eq!(
+            media_endpoint_support("grok-imagine-image-2.0"),
+            (true, false)
+        );
+        assert_eq!(
+            media_endpoint_support("grok-imagine-video-1.5"),
+            (false, true)
+        );
+        assert_eq!(media_endpoint_support("grok-4.7"), (false, false));
+        assert!(supports_image_generation("grok-imagine-image-2.0"));
+        assert!(supports_video_generation("grok-imagine-video-1.5-lite"));
+        assert!(!supports_image_generation("grok-imagine-image-2.1"));
+        assert!(!supports_video_generation("grok-imagine-video-2.0"));
+
+        let models = fallback_models();
+        let chat = models
+            .iter()
+            .find(|model| model["id"] == "grok-4.7")
+            .unwrap();
+        let image = models
+            .iter()
+            .find(|model| model["id"] == "grok-imagine-image-2.0")
+            .unwrap();
+        assert_eq!(chat["endpoint_support"]["images/generations"], false);
+        assert_eq!(chat["endpoint_support"]["videos/generations"], false);
+        assert_eq!(image["endpoint_support"]["images/generations"], true);
+        assert_eq!(image["endpoint_support"]["videos/generations"], false);
+    }
+
+    #[test]
+    fn ac_007_grok_video_status_normalizes_terminal_state_and_preserves_video_url() {
+        let output = translate_grok_video_status(
+            serde_json::json!({
+                "request_id":"video_123",
+                "status":"done",
+                "video":{"url":"https://video.example.test/output.mp4"}
+            }),
+            "video_123",
+            Some("grok-imagine-video-1.5"),
+        )
+        .unwrap();
+        assert_eq!(output["status"], "completed");
+        assert_eq!(output["provider_status"], "done");
+        assert_eq!(output["url"], "https://video.example.test/output.mp4");
+        assert_eq!(output["status_url"], "/v1/videos/video_123?provider=grk");
+    }
+
+    #[test]
+    fn ac_011_grok_media_provider_errors_are_recognized_without_echoing_them() {
+        let value = serde_json::json!({"error":{"message":"secret provider detail"}});
+        assert!(super::grok_media_provider_error(&value));
+
+        let output = translate_grok_video_status(
+            serde_json::json!({
+                "request_id":"video_123",
+                "status":"failed",
+                "error":{"message":"secret provider detail"}
+            }),
+            "video_123",
+            Some("grok-imagine-video-1.5"),
+        )
+        .unwrap();
+        let serialized = serde_json::to_string(&output).unwrap();
+        assert!(serialized.contains("Video generation failed"));
+        assert!(!serialized.contains("secret provider detail"));
     }
 
     #[test]

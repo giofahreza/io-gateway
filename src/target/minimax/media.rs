@@ -4,6 +4,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use bytes::Bytes;
+use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
@@ -11,12 +12,28 @@ use super::{accounts::MiniMaxAccount, api::normalize_base_url};
 
 pub const IMAGE_MODEL: &str = "image-01";
 pub const IMAGE_MODEL_LIVE: &str = "image-01-live";
+pub const IMAGE_MODEL_H3: &str = "MiniMax-H3-Image";
+pub const IMAGE_MODEL_H3_HIGHSPEED: &str = "MiniMax-H3-Image-Highspeed";
 pub const VIDEO_MODEL_H3: &str = "MiniMax-H3";
+pub const VIDEO_MODEL_H3_HIGHSPEED: &str = "MiniMax-H3-Highspeed";
+pub const VIDEO_MODEL_H3_LITE: &str = "MiniMax-H3-Lite";
 pub const VIDEO_MODEL_H3_MAX: &str = "MiniMax-H3-Max";
+pub const VIDEO_MODEL_H3_MAX_TURBO: &str = "MiniMax-H3-Max-Turbo";
+pub const VIDEO_MODEL_H3_MG: &str = "MiniMax-H3-MG";
+pub const VIDEO_MODEL_H3_NC: &str = "MiniMax-H3-NC";
 
 const VIDEO_TASK_BINDING_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const IMAGE_ASPECT_RATIOS: &[&str] = &["1:1", "16:9", "4:3", "3:2", "2:3", "3:4", "9:16", "21:9"];
 const VIDEO_ASPECT_RATIOS: &[&str] = &["adaptive", "21:9", "16:9", "4:3", "1:1", "3:4", "9:16"];
+const H3_VIDEO_MODELS: &[&str] = &[
+    VIDEO_MODEL_H3,
+    VIDEO_MODEL_H3_HIGHSPEED,
+    VIDEO_MODEL_H3_LITE,
+    VIDEO_MODEL_H3_MAX,
+    VIDEO_MODEL_H3_MAX_TURBO,
+    VIDEO_MODEL_H3_MG,
+    VIDEO_MODEL_H3_NC,
+];
 const LEGACY_VIDEO_MODELS: &[&str] = &[
     "MiniMax-Hailuo-2.3",
     "MiniMax-Hailuo-2.3-Fast",
@@ -35,6 +52,12 @@ enum VideoApi {
     LegacyV1,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ImageApi {
+    H3,
+    LegacyV1,
+}
+
 /// Associates a MiniMax video task with the account that created it. MiniMax
 /// tasks are account-scoped, so polling must not use round-robin routing.
 #[derive(Clone)]
@@ -48,41 +71,80 @@ pub(crate) struct VideoTaskBinding {
 pub(crate) fn media_model_records() -> Vec<Value> {
     let mut models = vec![
         json!({
+            "id": IMAGE_MODEL_H3,
+            "object": "model",
+            "created": 0,
+            "owned_by": "minimax",
+            "capabilities": ["images"],
+            "endpoint_support": {
+                "images/generations": true,
+                "videos/generations": false,
+                "videos/{task_id}": false
+            }
+        }),
+        json!({
+            "id": IMAGE_MODEL_H3_HIGHSPEED,
+            "object": "model",
+            "created": 0,
+            "owned_by": "minimax",
+            "capabilities": ["images"],
+            "endpoint_support": {
+                "images/generations": true,
+                "videos/generations": false,
+                "videos/{task_id}": false
+            }
+        }),
+        json!({
             "id": IMAGE_MODEL,
             "object": "model",
             "created": 0,
             "owned_by": "minimax",
-            "capabilities": ["images"]
+            "capabilities": ["images"],
+            "endpoint_support": {
+                "images/generations": true,
+                "videos/generations": false,
+                "videos/{task_id}": false
+            }
         }),
         json!({
             "id": IMAGE_MODEL_LIVE,
             "object": "model",
             "created": 0,
             "owned_by": "minimax",
-            "capabilities": ["images"]
-        }),
-        json!({
-            "id": VIDEO_MODEL_H3,
-            "object": "model",
-            "created": 0,
-            "owned_by": "minimax",
-            "capabilities": ["video"]
-        }),
-        json!({
-            "id": VIDEO_MODEL_H3_MAX,
-            "object": "model",
-            "created": 0,
-            "owned_by": "minimax",
-            "capabilities": ["video"]
+            "capabilities": ["images"],
+            "endpoint_support": {
+                "images/generations": true,
+                "videos/generations": false,
+                "videos/{task_id}": false
+            }
         }),
     ];
+    models.extend(H3_VIDEO_MODELS.iter().map(|id| {
+        json!({
+            "id": id,
+            "object": "model",
+            "created": 0,
+            "owned_by": "minimax",
+            "capabilities": ["video"],
+            "endpoint_support": {
+                "images/generations": false,
+                "videos/generations": true,
+                "videos/{task_id}": true
+            }
+        })
+    }));
     models.extend(LEGACY_VIDEO_MODELS.iter().map(|id| {
         json!({
             "id": id,
             "object": "model",
             "created": 0,
             "owned_by": "minimax",
-            "capabilities": ["video"]
+            "capabilities": ["video"],
+            "endpoint_support": {
+                "images/generations": false,
+                "videos/generations": true,
+                "videos/{task_id}": true
+            }
         })
     }));
     models
@@ -127,10 +189,15 @@ pub async fn image_generations(
         .and_then(Value::as_str)
         .unwrap_or(IMAGE_MODEL)
         .to_string();
+    let image_api = image_api_for_model(&model).expect("validated MiniMax image model");
+    let upstream_path = match image_api {
+        ImageApi::H3 => "/v1/images/generations",
+        ImageApi::LegacyV1 => "/v1/image_generation",
+    };
     let context = crate::minimax_usage_context(
         &account,
         Some(model.clone()),
-        "/minimax/v1/image_generation",
+        &format!("/minimax{}", upstream_path),
         crate::prompt_metrics_from_request_value(&raw),
     );
     if let Err(response) = crate::reserve_api_key_budgets_for_prepared_dispatch(
@@ -144,54 +211,70 @@ pub async fn image_generations(
         return response;
     }
     crate::record_minimax_request(&state, &context);
+    let stream = payload.get("stream").and_then(Value::as_bool) == Some(true);
     let response = state
         .client
-        .post(media_url(
-            account.base_url.as_deref(),
-            "/v1/image_generation",
-        ))
+        .post(media_url(account.base_url.as_deref(), upstream_path))
         .header(
             "Authorization",
             format!("Bearer {}", account.api_key.trim()),
         )
         .header("Content-Type", "application/json")
-        .header("Accept", "application/json")
+        .header(
+            "Accept",
+            if stream {
+                "text/event-stream"
+            } else {
+                "application/json"
+            },
+        )
         .json(&payload)
-        .timeout(Duration::from_secs(180))
+        .timeout(if image_api == ImageApi::H3 {
+            Duration::from_secs(610)
+        } else {
+            Duration::from_secs(180)
+        })
         .send()
         .await;
 
     let response = match response {
         Ok(response) => response,
-        Err(err) => {
-            let message = format!("MiniMax image request failed: {}", err);
-            crate::record_minimax_error(&state, &context, &message);
-            return upstream_failure(&message);
+        Err(_) => {
+            let message =
+                crate::source::v1::response::safe_upstream_error_message(StatusCode::BAD_GATEWAY);
+            crate::record_minimax_error(&state, &context, message);
+            return upstream_failure(message);
         }
     };
     let status = response.status();
-    let bytes = match response.bytes().await {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            let message = format!("MiniMax image response body failed: {}", err);
-            crate::record_minimax_error(&state, &context, &message);
-            return upstream_failure(&message);
-        }
-    };
     if !status.is_success() {
-        let message = format!(
-            "MiniMax image generation returned {}: {}",
-            status,
-            String::from_utf8_lossy(&bytes)
-        );
-        crate::record_minimax_error(&state, &context, &message);
+        let message = crate::source::v1::response::safe_upstream_error_message(status);
+        crate::record_minimax_error(&state, &context, message);
         return (
             status,
             [("Content-Type", "application/json")],
-            crate::source::v1::response::upstream_error_to_openai(status, &bytes),
+            crate::source::v1::response::upstream_error_to_openai(status, &Bytes::new()),
         )
             .into_response();
     }
+    let is_event_stream = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.to_ascii_lowercase().contains("text/event-stream"));
+    if stream && is_event_stream {
+        let response = stream_image_generation(&state, &context, response);
+        return response;
+    }
+    let bytes = match response.bytes().await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            let message =
+                crate::source::v1::response::safe_upstream_error_message(StatusCode::BAD_GATEWAY);
+            crate::record_minimax_error(&state, &context, message);
+            return upstream_failure(message);
+        }
+    };
     let value: Value = match serde_json::from_slice(&bytes) {
         Ok(value) => value,
         Err(err) => {
@@ -295,35 +378,33 @@ pub async fn video_generations(
 
     let response = match response {
         Ok(response) => response,
-        Err(err) => {
-            let message = format!("MiniMax video request failed: {}", err);
-            crate::record_minimax_error(&state, &context, &message);
-            return upstream_failure(&message);
+        Err(_) => {
+            let message =
+                crate::source::v1::response::safe_upstream_error_message(StatusCode::BAD_GATEWAY);
+            crate::record_minimax_error(&state, &context, message);
+            return upstream_failure(message);
         }
     };
     let status = response.status();
-    let bytes = match response.bytes().await {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            let message = format!("MiniMax video response body failed: {}", err);
-            crate::record_minimax_error(&state, &context, &message);
-            return upstream_failure(&message);
-        }
-    };
     if !status.is_success() {
-        let message = format!(
-            "MiniMax video generation returned {}: {}",
-            status,
-            String::from_utf8_lossy(&bytes)
-        );
-        crate::record_minimax_error(&state, &context, &message);
+        let message = crate::source::v1::response::safe_upstream_error_message(status);
+        crate::record_minimax_error(&state, &context, message);
         return (
             status,
             [("Content-Type", "application/json")],
-            crate::source::v1::response::upstream_error_to_openai(status, &bytes),
+            crate::source::v1::response::upstream_error_to_openai(status, &Bytes::new()),
         )
             .into_response();
     }
+    let bytes = match response.bytes().await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            let message =
+                crate::source::v1::response::safe_upstream_error_message(StatusCode::BAD_GATEWAY);
+            crate::record_minimax_error(&state, &context, message);
+            return upstream_failure(message);
+        }
+    };
     let value: Value = match serde_json::from_slice(&bytes) {
         Ok(value) => value,
         Err(err) => {
@@ -394,7 +475,7 @@ pub async fn video_status(
         .as_ref()
         .map(|binding| vec![binding.api])
         .unwrap_or_else(|| vec![VideoApi::H3V2, VideoApi::LegacyV1]);
-    let mut last_not_found = None;
+    let mut last_not_found = false;
     for account in accounts {
         for api in &api_candidates {
             let upstream_path = match api {
@@ -423,12 +504,6 @@ pub async fn video_status(
                 }
             };
             let status = response.status();
-            let bytes = match response.bytes().await {
-                Ok(bytes) => bytes,
-                Err(err) => {
-                    return upstream_failure(&format!("MiniMax video status body failed: {}", err));
-                }
-            };
             if !status.is_success() {
                 // Bindings do not survive a gateway restart. A read-only status
                 // lookup can safely try both APIs and enabled accounts then.
@@ -438,16 +513,26 @@ pub async fn video_status(
                         StatusCode::NOT_FOUND | StatusCode::FORBIDDEN | StatusCode::BAD_REQUEST
                     )
                 {
-                    last_not_found = Some(bytes);
+                    last_not_found = true;
                     continue;
                 }
                 return (
                     status,
                     [("Content-Type", "application/json")],
-                    crate::source::v1::response::upstream_error_to_openai(status, &bytes),
+                    crate::source::v1::response::upstream_error_to_openai(status, &Bytes::new()),
                 )
                     .into_response();
             }
+            let bytes = match response.bytes().await {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    return upstream_failure(
+                        crate::source::v1::response::safe_upstream_error_message(
+                            StatusCode::BAD_GATEWAY,
+                        ),
+                    );
+                }
+            };
             let value: Value = match serde_json::from_slice(&bytes) {
                 Ok(value) => value,
                 Err(err) => {
@@ -491,11 +576,14 @@ pub async fn video_status(
         }
     }
 
-    if let Some(bytes) = last_not_found {
+    if last_not_found {
         return (
             StatusCode::NOT_FOUND,
             [("Content-Type", "application/json")],
-            crate::source::v1::response::upstream_error_to_openai(StatusCode::NOT_FOUND, &bytes),
+            crate::source::v1::response::upstream_error_to_openai(
+                StatusCode::NOT_FOUND,
+                &Bytes::new(),
+            ),
         )
             .into_response();
     }
@@ -504,15 +592,20 @@ pub async fn video_status(
 
 pub(crate) fn build_image_payload(raw: &Value) -> Result<Value, String> {
     let model = request_model(raw)?;
-    if !matches!(model.as_str(), IMAGE_MODEL | IMAGE_MODEL_LIVE) {
-        return Err(format!(
-            "MiniMax image generation requires '{}' or '{}'",
-            IMAGE_MODEL, IMAGE_MODEL_LIVE
-        ));
+    match image_api_for_model(&model) {
+        Some(ImageApi::H3) => build_h3_image_payload(raw, &model),
+        Some(ImageApi::LegacyV1) => build_legacy_image_payload(raw, &model),
+        None => Err(format!("unsupported MiniMax image model '{}'", model)),
     }
+}
+
+fn build_legacy_image_payload(raw: &Value, model: &str) -> Result<Value, String> {
     let prompt = required_string(raw, "prompt")?;
     if prompt.chars().count() > 1500 {
         return Err("MiniMax image prompt must not exceed 1500 characters".to_string());
+    }
+    if raw.get("stream").and_then(Value::as_bool) == Some(true) {
+        return Err("streaming is supported only by MiniMax-H3-Image models".to_string());
     }
 
     let mut payload = json!({
@@ -583,6 +676,175 @@ pub(crate) fn build_image_payload(raw: &Value) -> Result<Value, String> {
     Ok(payload)
 }
 
+fn build_h3_image_payload(raw: &Value, model: &str) -> Result<Value, String> {
+    let prompt = required_string(raw, "prompt")?;
+    if prompt.chars().count() > 32_000 {
+        return Err("MiniMax H3 image prompt must not exceed 32000 characters".to_string());
+    }
+
+    let mut payload = json!({
+        "model": model,
+        "prompt": prompt,
+        "response_format": "url",
+    });
+    let n = raw.get("n").map_or(Ok(1), |value| {
+        value
+            .as_u64()
+            .filter(|n| (1..=10).contains(n))
+            .ok_or_else(|| "MiniMax H3 image n must be an integer from 1 to 10".to_string())
+    })?;
+    payload["n"] = json!(n);
+
+    let size = raw
+        .get("size")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let has_fixed_size = if let Some(size) = size {
+        if size.eq_ignore_ascii_case("auto") {
+            payload["size"] = Value::String("auto".to_string());
+            false
+        } else {
+            validate_h3_image_dimensions(size)?;
+            payload["size"] = Value::String(size.to_string());
+            true
+        }
+    } else {
+        false
+    };
+
+    if has_fixed_size && (raw.get("aspect_ratio").is_some() || raw.get("area").is_some()) {
+        return Err(
+            "MiniMax H3 image size cannot be combined with aspect_ratio or area".to_string(),
+        );
+    }
+    if !has_fixed_size {
+        if let Some(aspect_ratio) = raw.get("aspect_ratio") {
+            let aspect_ratio = aspect_ratio
+                .as_str()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| "MiniMax H3 image aspect_ratio must be a string".to_string())?;
+            validate_h3_aspect_ratio(aspect_ratio)?;
+            payload["aspect_ratio"] = Value::String(aspect_ratio.to_string());
+        }
+        if let Some(area) = raw.get("area") {
+            let area = area
+                .as_str()
+                .map(str::trim)
+                .filter(|value| matches!(*value, "1K" | "2K" | "4K"))
+                .ok_or_else(|| "MiniMax H3 image area must be 1K, 2K, or 4K".to_string())?;
+            payload["area"] = Value::String(area.to_string());
+        }
+    }
+
+    if let Some(disable) = raw.get("disable_prompt_enhanced") {
+        if !disable.is_boolean() {
+            return Err("MiniMax H3 image disable_prompt_enhanced must be a boolean".to_string());
+        }
+        if disable == true && !has_fixed_size {
+            let aspect_ratio = payload
+                .get("aspect_ratio")
+                .and_then(Value::as_str)
+                .unwrap_or("auto");
+            if aspect_ratio == "auto" {
+                return Err(
+                    "MiniMax H3 image with prompt enhancement disabled requires a fixed size or aspect_ratio"
+                        .to_string(),
+                );
+            }
+        }
+        payload["disable_prompt_enhanced"] = disable.clone();
+    }
+
+    if let Some(output_format) = raw.get("output_format") {
+        let output_format = output_format
+            .as_str()
+            .map(str::trim)
+            .filter(|value| matches!(*value, "png" | "jpeg" | "jpg" | "webp"))
+            .ok_or_else(|| {
+                "MiniMax H3 image output_format must be png, jpeg, jpg, or webp".to_string()
+            })?;
+        payload["output_format"] = Value::String(if output_format == "jpg" {
+            "jpeg".to_string()
+        } else {
+            output_format.to_string()
+        });
+    }
+    if let Some(response_format) = raw.get("response_format") {
+        let response_format = response_format
+            .as_str()
+            .map(str::trim)
+            .filter(|value| matches!(*value, "url" | "b64_json"))
+            .ok_or_else(|| {
+                "MiniMax H3 image response_format must be url or b64_json".to_string()
+            })?;
+        payload["response_format"] = Value::String(response_format.to_string());
+    }
+    if let Some(stream) = raw.get("stream") {
+        if !stream.is_boolean() {
+            return Err("MiniMax H3 image stream must be a boolean".to_string());
+        }
+        if stream == true && payload["response_format"] == "b64_json" {
+            return Err("MiniMax H3 image streaming does not support b64_json".to_string());
+        }
+        payload["stream"] = stream.clone();
+    }
+    Ok(payload)
+}
+
+fn validate_h3_image_dimensions(value: &str) -> Result<(), String> {
+    let (width, height) = value
+        .split_once('x')
+        .ok_or_else(|| "MiniMax H3 image size must use WIDTHxHEIGHT or auto".to_string())?;
+    let width = width
+        .parse::<u64>()
+        .map_err(|_| "MiniMax H3 image width must be an integer".to_string())?;
+    let height = height
+        .parse::<u64>()
+        .map_err(|_| "MiniMax H3 image height must be an integer".to_string())?;
+    let area = width.saturating_mul(height);
+    if width == 0
+        || height == 0
+        || !(655_360..=20_000_000).contains(&area)
+        || width.saturating_mul(3) < height
+        || height.saturating_mul(3) < width
+    {
+        return Err(
+            "MiniMax H3 image dimensions must have 655360-20000000 pixels and a 1:3 to 3:1 aspect ratio"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn validate_h3_aspect_ratio(value: &str) -> Result<(), String> {
+    if value == "auto" {
+        return Ok(());
+    }
+    let (width, height) = value
+        .split_once(':')
+        .ok_or_else(|| "MiniMax H3 image aspect_ratio must use X:Y or auto".to_string())?;
+    let width = width
+        .parse::<u64>()
+        .ok()
+        .filter(|value| (1..=300).contains(value))
+        .ok_or_else(|| {
+            "MiniMax H3 image aspect_ratio values must be integers from 1 to 300".to_string()
+        })?;
+    let height = height
+        .parse::<u64>()
+        .ok()
+        .filter(|value| (1..=300).contains(value))
+        .ok_or_else(|| {
+            "MiniMax H3 image aspect_ratio values must be integers from 1 to 300".to_string()
+        })?;
+    if width.saturating_mul(3) < height || height.saturating_mul(3) < width {
+        return Err("MiniMax H3 image aspect_ratio must be between 1:3 and 3:1".to_string());
+    }
+    Ok(())
+}
+
 pub(crate) fn build_video_payload(raw: &Value) -> Result<Value, String> {
     let model = request_model(raw)?;
     match video_api_for_model(&model) {
@@ -594,11 +856,16 @@ pub(crate) fn build_video_payload(raw: &Value) -> Result<Value, String> {
 
 fn build_h3_video_payload(raw: &Value, model: &str) -> Result<Value, String> {
     let (content, content_info) = build_video_content(raw)?;
-    let duration = raw.get("duration").and_then(Value::as_u64).unwrap_or(5);
-    let valid_duration = match model {
-        VIDEO_MODEL_H3 => (4..=15).contains(&duration),
-        VIDEO_MODEL_H3_MAX => (5..=15).contains(&duration),
-        _ => false,
+    let duration = match raw.get("duration") {
+        Some(value) => value
+            .as_u64()
+            .ok_or_else(|| "MiniMax video duration must be an integer".to_string())?,
+        None => 5,
+    };
+    let valid_duration = if matches!(model, VIDEO_MODEL_H3_MAX | VIDEO_MODEL_H3_MAX_TURBO) {
+        (5..=15).contains(&duration)
+    } else {
+        (4..=15).contains(&duration)
     };
     if !valid_duration {
         return Err(format!(
@@ -607,13 +874,20 @@ fn build_h3_video_payload(raw: &Value, model: &str) -> Result<Value, String> {
         ));
     }
 
-    let resolution = raw
-        .get("resolution")
-        .and_then(Value::as_str)
-        .unwrap_or("768P");
+    let resolution = match raw.get("resolution") {
+        Some(value) => value
+            .as_str()
+            .ok_or_else(|| "MiniMax video resolution must be a string".to_string())?,
+        None => "768P",
+    };
     let valid_resolution = match model {
-        VIDEO_MODEL_H3 => matches!(resolution, "768P" | "2K"),
-        VIDEO_MODEL_H3_MAX => matches!(resolution, "480P" | "768P"),
+        VIDEO_MODEL_H3 => matches!(resolution, "480P" | "768P" | "2K"),
+        VIDEO_MODEL_H3_MG => matches!(resolution, "768P" | "2K"),
+        VIDEO_MODEL_H3_HIGHSPEED
+        | VIDEO_MODEL_H3_LITE
+        | VIDEO_MODEL_H3_MAX
+        | VIDEO_MODEL_H3_MAX_TURBO
+        | VIDEO_MODEL_H3_NC => matches!(resolution, "480P" | "768P"),
         _ => false,
     };
     if !valid_resolution {
@@ -623,24 +897,30 @@ fn build_h3_video_payload(raw: &Value, model: &str) -> Result<Value, String> {
         ));
     }
 
-    if model == VIDEO_MODEL_H3_MAX && content_info.has_reference_media {
-        return Err(format!(
-            "{} does not support reference image, video, or audio input",
-            VIDEO_MODEL_H3_MAX
-        ));
-    }
-
-    let default_ratio = if content_info.has_media {
+    let adaptive_reference_unsupported = matches!(model, VIDEO_MODEL_H3_LITE | VIDEO_MODEL_H3_NC)
+        && content_info.has_reference_media
+        && !content_info.has_frame;
+    let default_ratio = if content_info.has_frame {
+        "adaptive"
+    } else if content_info.has_reference_media && !adaptive_reference_unsupported {
         "adaptive"
     } else {
         "16:9"
     };
-    let mut ratio = raw
-        .get("ratio")
-        .and_then(Value::as_str)
-        .unwrap_or(default_ratio);
+    let mut ratio = match raw.get("ratio") {
+        Some(value) => value
+            .as_str()
+            .ok_or_else(|| "MiniMax video ratio must be a string".to_string())?,
+        None => default_ratio,
+    };
     if !VIDEO_ASPECT_RATIOS.contains(&ratio) {
         return Err(format!("unsupported MiniMax video ratio '{}'", ratio));
+    }
+    if adaptive_reference_unsupported && ratio == "adaptive" {
+        return Err(format!(
+            "{} reference generation requires a concrete ratio",
+            model
+        ));
     }
     if !content_info.has_media && ratio == "adaptive" {
         return Err("MiniMax text-to-video requires a concrete ratio".to_string());
@@ -660,6 +940,26 @@ fn build_h3_video_payload(raw: &Value, model: &str) -> Result<Value, String> {
         "resolution": resolution,
         "ratio": ratio,
     });
+    if let Some(generate_audio) = raw.get("generate_audio") {
+        if !generate_audio.is_boolean() {
+            return Err("MiniMax video generate_audio must be a boolean".to_string());
+        }
+        payload["generate_audio"] = generate_audio.clone();
+    }
+    if let Some(extra) = raw.get("extra") {
+        if !matches!(model, VIDEO_MODEL_H3_MAX | VIDEO_MODEL_H3_MAX_TURBO) {
+            return Err(format!("{} does not support extra", model));
+        }
+        let mode = extra
+            .get("prompt_expansion_mode")
+            .and_then(Value::as_str)
+            .filter(|value| matches!(*value, "disabled" | "balanced" | "quality"))
+            .ok_or_else(|| {
+                "MiniMax video extra.prompt_expansion_mode must be disabled, balanced, or quality"
+                    .to_string()
+            })?;
+        payload["extra"] = json!({ "prompt_expansion_mode": mode });
+    }
     attach_video_callback_url(&mut payload, raw)?;
     Ok(payload)
 }
@@ -787,6 +1087,18 @@ fn attach_video_callback_url(payload: &mut Value, raw: &Value) -> Result<(), Str
 }
 
 pub(crate) fn translate_image_response(value: &Value, model: &str) -> Result<Value, String> {
+    if let Some(data) = value.get("data").and_then(Value::as_array) {
+        if data.is_empty() {
+            return Err("MiniMax image response did not include generated images".to_string());
+        }
+        let mut output = value.clone();
+        if output.get("created").is_none() {
+            output["created"] = json!(chrono::Utc::now().timestamp());
+        }
+        output["model"] = Value::String(model.to_string());
+        output["provider"] = Value::String("minimax".to_string());
+        return Ok(output);
+    }
     let data = value
         .get("data")
         .and_then(Value::as_object)
@@ -858,6 +1170,10 @@ pub(crate) fn translate_video_status(
             .or_else(|| binding.map(|binding| binding.model.as_str())),
         "task": task.clone(),
     });
+    if status == "failed" {
+        output["task"] = json!({"id":id,"status":provider_status});
+        output["error"] = json!("Video generation failed");
+    }
     for key in ["duration", "resolution", "ratio", "usage"] {
         if let Some(value) = task_object.get(key) {
             output[key] = value.clone();
@@ -899,6 +1215,10 @@ fn translate_legacy_video_status(
         "model": binding.map(|binding| binding.model.as_str()),
         "task": value,
     });
+    if status == "failed" {
+        output["task"] = json!({"task_id":id,"status":provider_status});
+        output["error"] = json!("Video generation failed");
+    }
     for key in ["file_id", "video_width", "video_height", "usage"] {
         if let Some(value) = value.get(key) {
             output[key] = value.clone();
@@ -941,19 +1261,18 @@ async fn legacy_video_download_url(
         .timeout(Duration::from_secs(60))
         .send()
         .await
-        .map_err(|err| format!("MiniMax legacy video file request failed: {}", err))?;
+        .map_err(|_| {
+            crate::source::v1::response::safe_upstream_error_message(StatusCode::BAD_GATEWAY)
+                .to_string()
+        })?;
     let status = response.status();
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|err| format!("MiniMax legacy video file body failed: {}", err))?;
     if !status.is_success() {
-        return Err(format!(
-            "MiniMax legacy video file request returned {}: {}",
-            status,
-            String::from_utf8_lossy(&bytes)
-        ));
+        return Err(crate::source::v1::response::safe_upstream_error_message(status).to_string());
     }
+    let bytes = response.bytes().await.map_err(|_| {
+        crate::source::v1::response::safe_upstream_error_message(StatusCode::BAD_GATEWAY)
+            .to_string()
+    })?;
     let value: Value = serde_json::from_slice(&bytes)
         .map_err(|err| format!("invalid MiniMax legacy video file response: {}", err))?;
     if let Some((_status, message)) = minimax_api_error(&value) {
@@ -1298,10 +1617,20 @@ fn request_model(raw: &Value) -> Result<String, String> {
 }
 
 fn video_api_for_model(model: &str) -> Option<VideoApi> {
-    if matches!(model, VIDEO_MODEL_H3 | VIDEO_MODEL_H3_MAX) {
+    if H3_VIDEO_MODELS.contains(&model) {
         Some(VideoApi::H3V2)
     } else if LEGACY_VIDEO_MODELS.contains(&model) {
         Some(VideoApi::LegacyV1)
+    } else {
+        None
+    }
+}
+
+fn image_api_for_model(model: &str) -> Option<ImageApi> {
+    if matches!(model, IMAGE_MODEL_H3 | IMAGE_MODEL_H3_HIGHSPEED) {
+        Some(ImageApi::H3)
+    } else if matches!(model, IMAGE_MODEL | IMAGE_MODEL_LIVE) {
+        Some(ImageApi::LegacyV1)
     } else {
         None
     }
@@ -1385,12 +1714,6 @@ fn minimax_api_error(value: &Value) -> Option<(StatusCode, String)> {
     if code == 0 {
         return None;
     }
-    let message = base
-        .get("status_msg")
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or("MiniMax request failed")
-        .to_string();
     let status = match code {
         1002 | 2056 => StatusCode::TOO_MANY_REQUESTS,
         1004 | 2049 => StatusCode::UNAUTHORIZED,
@@ -1399,7 +1722,15 @@ fn minimax_api_error(value: &Value) -> Option<(StatusCode, String)> {
         2013 => StatusCode::BAD_REQUEST,
         _ => StatusCode::BAD_GATEWAY,
     };
-    Some((status, format!("MiniMax error {}: {}", code, message)))
+    let message = match code {
+        1002 => "MiniMax rate limit exceeded",
+        2056 => "Token Plan usage limit reached",
+        1004 | 2049 => "MiniMax authentication failed",
+        1008 => "MiniMax billing limit reached",
+        1026 | 2013 => "MiniMax rejected the request",
+        _ => crate::source::v1::response::safe_upstream_error_message(status),
+    };
+    Some((status, message.to_string()))
 }
 
 fn video_task_id(value: &Value) -> Option<String> {
@@ -1463,6 +1794,181 @@ fn json_bytes(value: &Value) -> Bytes {
     Bytes::from(serde_json::to_vec(value).unwrap_or_default())
 }
 
+fn stream_image_generation(
+    state: &crate::AppState,
+    context: &crate::UsageContext,
+    response: reqwest::Response,
+) -> Response {
+    let usage_state = state.clone();
+    let usage_context = context.clone();
+    let lifecycle = crate::StreamRequestGuard::new(&usage_state, &usage_context);
+    let stream = async_stream::stream! {
+        let mut lifecycle = lifecycle;
+        let mut tracker = ImageGenerationSseTracker::default();
+        let mut upstream = response.bytes_stream();
+        while let Some(chunk) = upstream.next().await {
+            match chunk {
+                Ok(bytes) => {
+                    for frame in tracker.push(&bytes) {
+                        yield Ok::<Bytes, std::io::Error>(frame);
+                    }
+                    if tracker.has_error() {
+                        crate::record_minimax_error(
+                            &usage_state,
+                            &usage_context,
+                            "MiniMax image generation failed",
+                        );
+                        lifecycle.finish();
+                        return;
+                    }
+                }
+                Err(_) => {
+                    let message = crate::source::v1::response::safe_upstream_error_message(
+                        StatusCode::BAD_GATEWAY,
+                    );
+                    crate::record_minimax_error(&usage_state, &usage_context, message);
+                    lifecycle.finish();
+                    yield Err(std::io::Error::other("MiniMax image stream failed"));
+                    return;
+                }
+            }
+        }
+        if let Some(frame) = tracker.finish_pending() {
+            yield Ok::<Bytes, std::io::Error>(frame);
+        }
+        match tracker.finish() {
+            Err(message) => crate::record_minimax_error(&usage_state, &usage_context, &message),
+            Ok(Some(usage)) => crate::record_minimax_success(&usage_state, &usage_context, &usage),
+            Ok(None) => crate::record_request_completed_with_unknown_usage(&usage_state, &usage_context),
+        }
+        lifecycle.finish();
+    };
+
+    (
+        StatusCode::OK,
+        [
+            ("Content-Type", "text/event-stream; charset=utf-8"),
+            ("Cache-Control", "no-store"),
+        ],
+        axum::body::Body::from_stream(stream),
+    )
+        .into_response()
+}
+
+#[derive(Default)]
+struct ImageGenerationSseTracker {
+    buffer: Vec<u8>,
+    usage: Option<crate::UsageMetrics>,
+    saw_completed: bool,
+    terminal_error: bool,
+}
+
+impl ImageGenerationSseTracker {
+    fn push(&mut self, bytes: &Bytes) -> Vec<Bytes> {
+        self.buffer.extend_from_slice(bytes);
+        let mut frames = Vec::new();
+        while let Some((end, delimiter_len)) = find_image_sse_boundary(&self.buffer) {
+            let event = self.buffer.drain(..end + delimiter_len).collect::<Vec<_>>();
+            if self.absorb_event(&event[..end]) {
+                frames.push(sanitized_image_error_event());
+                self.buffer.clear();
+                break;
+            } else {
+                frames.push(Bytes::from(event));
+            }
+        }
+        frames
+    }
+
+    fn finish_pending(&mut self) -> Option<Bytes> {
+        if self.buffer.is_empty() {
+            return None;
+        }
+        let event = std::mem::take(&mut self.buffer);
+        if self.absorb_event(&event) {
+            Some(sanitized_image_error_event())
+        } else {
+            Some(Bytes::from(event))
+        }
+    }
+
+    fn has_error(&self) -> bool {
+        self.terminal_error
+    }
+
+    fn finish(self) -> Result<Option<crate::UsageMetrics>, String> {
+        if self.terminal_error {
+            return Err("MiniMax image generation failed".to_string());
+        }
+        if !self.saw_completed {
+            return Ok(None);
+        }
+        Ok(self.usage)
+    }
+
+    fn absorb_event(&mut self, event: &[u8]) -> bool {
+        let text = String::from_utf8_lossy(event);
+        if text.lines().any(|line| {
+            line.trim_end_matches('\r')
+                .strip_prefix("event:")
+                .is_some_and(|name| name.trim().eq_ignore_ascii_case("error"))
+        }) {
+            self.terminal_error = true;
+            return true;
+        }
+        let data = text
+            .lines()
+            .filter_map(|line| line.trim_end_matches('\r').strip_prefix("data:"))
+            .map(str::trim_start)
+            .collect::<Vec<_>>()
+            .join("\n");
+        if data.is_empty() || data == "[DONE]" {
+            return false;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(&data) else {
+            self.terminal_error = true;
+            return true;
+        };
+        let kind = value
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if kind == "error" {
+            self.terminal_error = true;
+            true
+        } else if kind.ends_with(".completed") {
+            self.saw_completed = true;
+            if value.get("usage").is_some() {
+                self.usage = Some(crate::usage_metrics_from_response_value(&value));
+            }
+            false
+        } else {
+            false
+        }
+    }
+}
+
+fn sanitized_image_error_event() -> Bytes {
+    Bytes::from_static(
+        b"data: {\"type\":\"error\",\"error\":{\"message\":\"MiniMax image generation failed\"}}\n\n",
+    )
+}
+
+fn find_image_sse_boundary(buffer: &[u8]) -> Option<(usize, usize)> {
+    for (index, byte) in buffer.iter().enumerate() {
+        if !matches!(byte, b'\r' | b'\n') {
+            continue;
+        }
+        let remaining = &buffer[index..];
+        for delimiter in [b"\r\n\r\n".as_slice(), b"\n\n", b"\r\n\n", b"\n\r\n"] {
+            if remaining.starts_with(delimiter) {
+                return Some((index, delimiter.len()));
+            }
+        }
+    }
+    None
+}
+
 fn authentication_error() -> Response {
     (
         StatusCode::UNAUTHORIZED,
@@ -1492,7 +1998,11 @@ fn not_found(message: &str) -> Response {
 }
 
 fn upstream_failure(message: &str) -> Response {
-    provider_error(StatusCode::BAD_GATEWAY, message)
+    let _ = message;
+    provider_error(
+        StatusCode::BAD_GATEWAY,
+        crate::source::v1::response::safe_upstream_error_message(StatusCode::BAD_GATEWAY),
+    )
 }
 
 fn provider_error(status: StatusCode, message: &str) -> Response {
@@ -1557,6 +2067,56 @@ mod tests {
     }
 
     #[test]
+    fn ac_007_h3_image_payload_matches_current_minimax_contract() {
+        let payload = build_image_payload(&json!({
+            "model": format!("min:{IMAGE_MODEL_H3}"),
+            "prompt": "A bright yellow mug",
+            "size": "2720x1536",
+            "n": 2,
+            "output_format": "jpg",
+            "response_format": "url",
+            "disable_prompt_enhanced": true
+        }))
+        .unwrap();
+
+        assert_eq!(payload["model"], IMAGE_MODEL_H3);
+        assert_eq!(payload["size"], "2720x1536");
+        assert_eq!(payload["n"], 2);
+        assert_eq!(payload["output_format"], "jpeg");
+        assert_eq!(payload["disable_prompt_enhanced"], true);
+        assert!(image_api_for_model(IMAGE_MODEL_H3_HIGHSPEED).is_some());
+    }
+
+    #[test]
+    fn ac_007_h3_image_rejects_invalid_size_and_stream_format_combinations() {
+        for request in [
+            json!({"model":IMAGE_MODEL_H3,"prompt":"x","size":"100x100"}),
+            json!({"model":IMAGE_MODEL_H3,"prompt":"x","size":"1024x1024","area":"2K"}),
+            json!({"model":IMAGE_MODEL_H3,"prompt":"x","disable_prompt_enhanced":true}),
+            json!({"model":IMAGE_MODEL_H3,"prompt":"x","stream":true,"response_format":"b64_json"}),
+        ] {
+            assert!(build_image_payload(&request).is_err(), "{request}");
+        }
+    }
+
+    #[test]
+    fn ac_007_minimax_catalog_separates_image_and_video_endpoints() {
+        let models = media_model_records();
+        let image = models
+            .iter()
+            .find(|model| model["id"] == IMAGE_MODEL_H3)
+            .unwrap();
+        let video = models
+            .iter()
+            .find(|model| model["id"] == VIDEO_MODEL_H3)
+            .unwrap();
+        assert_eq!(image["endpoint_support"]["images/generations"], true);
+        assert_eq!(image["endpoint_support"]["videos/generations"], false);
+        assert_eq!(video["endpoint_support"]["images/generations"], false);
+        assert_eq!(video["endpoint_support"]["videos/{task_id}"], true);
+    }
+
+    #[test]
     fn video_payload_supports_image_to_video() {
         let payload = build_video_payload(&json!({
             "model": "min:MiniMax-H3",
@@ -1588,17 +2148,117 @@ mod tests {
     }
 
     #[test]
-    fn video_payload_rejects_h3_max_reference_media() {
-        let err = build_video_payload(&json!({
+    fn ac_007_video_payload_supports_h3_max_reference_media() {
+        let payload = build_video_payload(&json!({
             "model": VIDEO_MODEL_H3_MAX,
             "prompt": "A mug rotates",
             "reference_images": ["https://example.com/mug.png"],
             "duration": 5,
             "resolution": "768P"
         }))
-        .unwrap_err();
+        .unwrap();
 
-        assert!(err.contains("does not support reference"));
+        assert_eq!(payload["model"], VIDEO_MODEL_H3_MAX);
+        assert_eq!(payload["content"][1]["role"], "reference_image");
+    }
+
+    #[test]
+    fn ac_007_h3_video_models_apply_documented_resolution_duration_and_ratio_rules() {
+        let highspeed = build_video_payload(&json!({
+            "model": VIDEO_MODEL_H3_HIGHSPEED,
+            "prompt": "A mug rotates",
+            "duration": 4,
+            "resolution": "768P",
+            "ratio": "16:9",
+            "generate_audio": false
+        }))
+        .unwrap();
+        assert_eq!(highspeed["generate_audio"], false);
+
+        for (model, resolution, duration) in [
+            (VIDEO_MODEL_H3_HIGHSPEED, "2K", 5),
+            (VIDEO_MODEL_H3_MG, "480P", 5),
+            (VIDEO_MODEL_H3_MAX_TURBO, "768P", 4),
+        ] {
+            let result = build_video_payload(&json!({
+                "model": model,
+                "prompt": "A mug rotates",
+                "duration": duration,
+                "resolution": resolution,
+                "ratio": "16:9"
+            }));
+            assert!(
+                result.is_err(),
+                "{model} accepted invalid settings: {result:?}"
+            );
+        }
+
+        let max = build_video_payload(&json!({
+            "model": VIDEO_MODEL_H3_MAX_TURBO,
+            "prompt": "A mug rotates",
+            "duration": 5,
+            "resolution": "768P",
+            "ratio": "16:9",
+            "extra": {"prompt_expansion_mode":"quality"}
+        }))
+        .unwrap();
+        assert_eq!(max["extra"]["prompt_expansion_mode"], "quality");
+    }
+
+    #[test]
+    fn ac_007_h3_video_rejects_malformed_optional_field_types() {
+        for request in [
+            json!({"model":VIDEO_MODEL_H3,"prompt":"x","duration":"5"}),
+            json!({"model":VIDEO_MODEL_H3,"prompt":"x","duration":5.5}),
+            json!({"model":VIDEO_MODEL_H3,"prompt":"x","resolution":768}),
+            json!({"model":VIDEO_MODEL_H3,"prompt":"x","ratio":16}),
+        ] {
+            assert!(build_video_payload(&request).is_err(), "{request}");
+        }
+    }
+
+    #[test]
+    fn ac_011_minimax_errors_and_failed_video_statuses_are_sanitized() {
+        let (_, api_message) = minimax_api_error(&json!({
+            "base_resp": {"status_code": 1008, "status_msg": "secret sk-private-key"}
+        }))
+        .unwrap();
+        assert!(!api_message.contains("secret"));
+        assert!(!api_message.contains("sk-private-key"));
+
+        let status = translate_video_status(
+            &json!({"task":{"id":"task-1","status":"failed","error":{"message":"secret provider detail"}}}),
+            "task-1",
+            None,
+        )
+        .unwrap();
+        let serialized = serde_json::to_string(&status).unwrap();
+        assert!(serialized.contains("Video generation failed"));
+        assert!(!serialized.contains("secret provider detail"));
+    }
+
+    #[test]
+    fn ac_011_minimax_image_sse_errors_are_redacted_before_forwarding() {
+        let mut tracker = ImageGenerationSseTracker::default();
+        let frames = tracker.push(&Bytes::from_static(
+            b"data: {\"type\":\"error\",\"error\":{\"message\":\"secret provider detail\"}}\n\n",
+        ));
+        let output = frames
+            .iter()
+            .map(|frame| std::str::from_utf8(frame).unwrap())
+            .collect::<String>();
+        assert!(output.contains("MiniMax image generation failed"));
+        assert!(!output.contains("secret provider detail"));
+        assert!(tracker.finish().is_err());
+
+        let mut malformed_tracker = ImageGenerationSseTracker::default();
+        let malformed = malformed_tracker.push(&Bytes::from_static(b"data: {not-json-secret}\n\n"));
+        let malformed = malformed
+            .iter()
+            .map(|frame| std::str::from_utf8(frame).unwrap())
+            .collect::<String>();
+        assert!(malformed.contains("MiniMax image generation failed"));
+        assert!(!malformed.contains("not-json-secret"));
     }
 
     #[test]

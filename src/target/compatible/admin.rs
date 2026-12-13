@@ -125,7 +125,7 @@ pub async fn save(
             .anthropic_base_url
             .as_deref()
             .is_none_or(|v| v.trim().is_empty());
-    let base_url = match normalize_url(if use_defaults {
+    let mut base_url = match normalize_url(if use_defaults {
         default_openai.as_deref()
     } else {
         payload.base_url.as_deref()
@@ -141,6 +141,20 @@ pub async fn save(
         Ok(url) => url,
         Err(err) => return failure(err),
     };
+    if service == super::accounts::Service::QwenModelStudio {
+        let Some(workspace_url) = base_url.as_deref() else {
+            return failure("Qwen Model Studio workspace URL is required");
+        };
+        base_url = match super::accounts::Service::model_studio_base_url(workspace_url) {
+            Ok(url) => Some(url),
+            Err(message) => return failure(message),
+        };
+        if anthropic_base_url.is_some() {
+            return failure(
+                "Qwen Model Studio accounts use one workspace URL; Anthropic URL is not supported",
+            );
+        }
+    }
     if base_url.is_none() && anthropic_base_url.is_none() {
         return failure("Enter an OpenAI or Anthropic base URL");
     }
@@ -217,8 +231,8 @@ pub async fn save(
         .filter(|a| a.service == service && a.api_key == api_key)
         .and_then(|a| a.cloud_auth.as_ref());
     let value = json!({"type":"compatible","account_id":id,"label":label,"api_key":api_key,
-        "cloud_auth":if service == super::accounts::Service::Custom { None } else { cloud_auth },
-        "service":service,"console_cookie":if service == super::accounts::Service::Custom { None } else { console_cookie },
+        "cloud_auth":if service.is_qwen_cloud() { cloud_auth } else { None::<&super::cloud_auth::Credentials> },
+        "service":service,"console_cookie":if service.is_qwen_cloud() { console_cookie } else { None },
         "base_url":base_url,"anthropic_base_url":anthropic_base_url,"models":models});
     if let Err(_) = crate::target::atomic_write_json(&std::path::Path::new(dir).join(&file), &value)
     {

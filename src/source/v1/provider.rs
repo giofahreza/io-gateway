@@ -68,10 +68,7 @@ pub fn validate_responses_compact_target(target: TargetModel) -> Result<(), Rout
 }
 
 pub fn validate_media_target(target: TargetModel) -> Result<(), RouteError> {
-    if matches!(
-        target,
-        TargetModel::Codex | TargetModel::Grok | TargetModel::MiniMax
-    ) {
+    if matches!(target, TargetModel::Grok | TargetModel::MiniMax) {
         return Ok(());
     }
     Err(RouteError {
@@ -138,6 +135,10 @@ fn parse_provider_prefixed_model(model: &str) -> Option<(TargetModel, String)> {
         return None;
     }
     Some((target, upstream_model.to_string()))
+}
+
+pub fn explicit_provider_model(model: &str) -> Option<(TargetModel, String)> {
+    parse_provider_prefixed_model(model)
 }
 
 fn target_from_provider_prefix(provider: &str) -> Option<TargetModel> {

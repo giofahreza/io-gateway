@@ -13,16 +13,16 @@ function ensureCompatibleModal() {
   modal.style.display = 'none';
   modal.innerHTML = `<div class="modal-card">
     <h2 id="compatibleTitle" style="margin-top:0">Add compatible API</h2>
-    <p class="muted">Connect a service that accepts OpenAI or Anthropic requests. Use its upstream model IDs here; clients select them with <code>cmp:</code>.</p>
+    <p id="compatibleIntro" class="muted">Connect a service that accepts OpenAI or Anthropic requests. Use its upstream model IDs here; clients select them with <code>cmp:</code>.</p>
     <form id="compatibleForm">
       <label for="compatibleService">Account type</label>
-      <select id="compatibleService"><option value="custom">Custom compatible API</option><option value="qwen_token_plan">Qwen Cloud Token Plan</option><option value="qwen_payg">Qwen Cloud Pay-as-you-go</option></select>
+      <select id="compatibleService"><option value="custom">Custom compatible API</option><option value="qwen_token_plan">Qwen Cloud Token Plan</option><option value="qwen_payg">Qwen Cloud Pay-as-you-go</option><option value="qwen_model_studio">Qwen Model Studio (Audio)</option></select>
       <div id="compatibleServiceHint" class="muted" style="margin:6px 0 12px" hidden></div>
       <label for="compatibleName">Name</label>
       <input id="compatibleName" required autocomplete="off" placeholder="e.g. Qwen Coding Plan">
-      <label for="compatibleFormat" style="margin-top:12px">API format</label>
-      <select id="compatibleFormat"><option value="openai">OpenAI compatible</option><option value="anthropic">Anthropic compatible</option><option value="both">Both formats</option></select>
-      <div id="compatibleOpenaiGroup"><label for="compatibleOpenai" style="margin-top:12px">OpenAI base URL</label><input id="compatibleOpenai" type="url" placeholder="https://example.com/v1"></div>
+      <div id="compatibleFormatGroup"><label for="compatibleFormat" style="margin-top:12px">API format</label>
+      <select id="compatibleFormat"><option value="openai">OpenAI compatible</option><option value="anthropic">Anthropic compatible</option><option value="both">Both formats</option></select></div>
+      <div id="compatibleOpenaiGroup"><label id="compatibleOpenaiLabel" for="compatibleOpenai" style="margin-top:12px">OpenAI base URL</label><input id="compatibleOpenai" type="url" placeholder="https://example.com/v1"></div>
       <div id="compatibleAnthropicGroup"><label for="compatibleAnthropic" style="margin-top:12px">Anthropic base URL</label><input id="compatibleAnthropic" type="url" placeholder="https://example.com/anthropic"></div>
       <label for="compatibleKey" style="margin-top:12px">API key</label>
       <input id="compatibleKey" type="password" autocomplete="new-password" spellcheck="false" placeholder="Enter the service API key">
@@ -48,7 +48,7 @@ function ensureCompatibleModal() {
       <label for="compatibleModels" style="margin-top:12px">Model IDs</label>
       <textarea id="compatibleModels" rows="3" required placeholder="qwen3.7-plus, qwen3.6-flash" aria-describedby="compatibleModelsHelp"></textarea>
       <div id="compatibleModelsHelp" class="muted">Separate IDs with commas or new lines, or fetch the service's model list.</div>
-      <div class="modal-actions" style="margin-top:12px"><button id="compatibleDiscover" type="button" class="secondary-button">Fetch models</button></div>
+      <div id="compatibleDiscoverGroup" class="modal-actions" style="margin-top:12px"><button id="compatibleDiscover" type="button" class="secondary-button">Fetch models</button></div>
       <p id="compatibleStatus" class="muted" role="status" aria-live="polite"></p>
       <div class="modal-actions"><button id="compatibleSave" type="submit">Save account</button><button id="compatibleClose" type="button" class="secondary-button">Cancel</button></div>
     </form></div>`;
@@ -77,7 +77,7 @@ function isQwenCloudAccount(account) {
 function detectQwenServiceFromKey() {
   const select = document.getElementById('compatibleService');
   const key = document.getElementById('compatibleKey').value.trim();
-  if (select.value === 'custom' || !key) return;
+  if (!['qwen_token_plan', 'qwen_payg'].includes(select.value) || !key) return;
   const service = key.startsWith('sk-sp-') ? 'qwen_token_plan' : 'qwen_payg';
   if (service === select.value) return;
   select.value = service;
@@ -102,15 +102,38 @@ function detectCompatibleService() {
 function updateCompatibleService(preset) {
   if (preset) cancelQwenCloudSignIn();
   const service = document.getElementById('compatibleService').value;
-  document.getElementById('compatibleConsoleGroup').hidden = service === 'custom';
-  const label = service === 'qwen_token_plan' ? 'Qwen Cloud Token Plan' : service === 'qwen_payg' ? 'Qwen Cloud Pay-as-you-go' : 'compatible API';
+  const qwenCloud = ['qwen_token_plan', 'qwen_payg'].includes(service);
+  const modelStudio = service === 'qwen_model_studio';
+  document.getElementById('compatibleIntro').textContent = modelStudio
+    ? 'Configure a Qwen Model Studio workspace for the supported audio routes. Use the upstream model IDs below; clients select them with cmp:.'
+    : 'Connect a service that accepts OpenAI or Anthropic requests. Use its upstream model IDs here; clients select them with cmp:.';
+  document.getElementById('compatibleFormatGroup').hidden = modelStudio;
+  document.getElementById('compatibleDiscoverGroup').hidden = modelStudio;
+  document.getElementById('compatibleModelsHelp').textContent = modelStudio
+    ? 'Enter supported audio model IDs manually: qwen-audio-3.0-asr-flash, qwen-audio-3.0-tts-plus, and qwen-audio-3.0-realtime-plus.'
+    : 'Separate IDs with commas or new lines, or fetch the service\'s model list.';
+  document.getElementById('compatibleModels').placeholder = modelStudio
+    ? 'qwen-audio-3.0-asr-flash, qwen-audio-3.0-tts-plus, qwen-audio-3.0-realtime-plus'
+    : 'qwen3.7-plus, qwen3.6-flash';
+  document.getElementById('compatibleConsoleGroup').hidden = !qwenCloud;
+  const label = service === 'qwen_token_plan' ? 'Qwen Cloud Token Plan'
+    : service === 'qwen_payg' ? 'Qwen Cloud Pay-as-you-go'
+    : modelStudio ? 'Qwen Model Studio' : 'compatible API';
   const isNew = !document.getElementById('compatibleForm').dataset.fileName;
-  document.getElementById('compatibleTitle').textContent = (isNew ? 'Add ' : 'Edit ') + (isNew && service !== 'custom' ? 'Qwen Cloud' : label);
+  document.getElementById('compatibleTitle').textContent = (isNew ? 'Add ' : 'Edit ')
+    + (isNew && qwenCloud ? 'Qwen Cloud' : label);
   const hint = document.getElementById('compatibleServiceHint');
   hint.hidden = service === 'custom';
-  hint.textContent = service === 'custom' ? '' : 'Detected from your API key: sk-sp- keys are Token Plan, other keys are Pay-as-you-go. Change the account type to override.'
-    + (service === 'qwen_payg' ? ' Pay-as-you-go keys only work in the region they were created in; Singapore is filled in, so edit the URLs for another region.' : '');
-  if (preset && service !== 'custom') {
+  hint.textContent = modelStudio
+    ? 'Audio routes use the configured Qwen Model Studio workspace URL and this account API key. Enter the workspace origin with its workspace ID and region, for example https://<workspace-id>.<region>.maas.aliyuncs.com.'
+    : qwenCloud ? 'Detected from your API key: sk-sp- keys are Token Plan, other keys are Pay-as-you-go. Change the account type to override.'
+      + (service === 'qwen_payg' ? ' Pay-as-you-go keys only work in the region they were created in; Singapore is filled in, so edit the URLs for another region.' : '')
+      : '';
+  const baseLabel = document.getElementById('compatibleOpenaiLabel');
+  baseLabel.textContent = modelStudio ? 'Qwen Model Studio workspace URL' : 'OpenAI base URL';
+  document.getElementById('compatibleOpenai').placeholder = modelStudio
+    ? 'https://<workspace-id>.<region>.maas.aliyuncs.com' : 'https://example.com/v1';
+  if (preset && qwenCloud) {
     const host = service === 'qwen_token_plan' ? 'token-plan' : 'ap-southeast-1';
     document.getElementById('compatibleOpenai').value = 'https://' + host + '.maas.qwencloudapi.com/compatible-mode/v1';
     document.getElementById('compatibleAnthropic').value = 'https://' + host + '.maas.qwencloudapi.com/apps/anthropic';
@@ -121,10 +144,20 @@ function updateCompatibleService(preset) {
     if (service === 'qwen_token_plan' && !models.value) models.value = 'auto';
     if (service === 'qwen_payg' && models.value.trim() === 'auto') models.value = '';
     updateCompatibleFormat();
+  } else if (preset && modelStudio) {
+    document.getElementById('compatibleAnthropic').value = '';
+    document.getElementById('compatibleFormat').value = 'openai';
+    const name = document.getElementById('compatibleName');
+    if (!name.value || ['Qwen Cloud Token Plan', 'Qwen Cloud Pay-as-you-go'].includes(name.value)) name.value = label;
+    updateCompatibleFormat();
   }
 }
 function updateCompatibleFormat() {
-  const format = document.getElementById('compatibleFormat').value;
+  const formatSelect = document.getElementById('compatibleFormat');
+  const modelStudio = document.getElementById('compatibleService').value === 'qwen_model_studio';
+  formatSelect.disabled = modelStudio;
+  if (modelStudio) formatSelect.value = 'openai';
+  const format = formatSelect.value;
   for (const [id, enabled] of [['Openai', format !== 'anthropic'], ['Anthropic', format !== 'openai']]) {
     document.getElementById('compatible' + id + 'Group').hidden = !enabled;
     document.getElementById('compatible' + id).required = enabled;

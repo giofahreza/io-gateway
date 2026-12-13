@@ -3,6 +3,7 @@ use bytes::Bytes;
 
 use crate::source::{RouteError, RoutedRequest};
 
+pub mod audio;
 pub mod chat_bridge;
 pub mod codex;
 pub mod multimodal;
@@ -30,12 +31,22 @@ pub fn route_to_target(
     }
 
     if *method == Method::GET && upstream_path.starts_with("videos/") {
-        return Ok(provider::convert(
-            crate::source::TargetModel::MiniMax,
-            upstream_path,
-            uri,
-            body,
-        ));
+        let provider_hint = uri.query().and_then(|query| {
+            url::form_urlencoded::parse(query.as_bytes())
+                .find(|(name, _)| name == "provider")
+                .map(|(_, value)| value.into_owned())
+        });
+        let target = match provider_hint.as_deref() {
+            None | Some("min") | Some("minimax") => crate::source::TargetModel::MiniMax,
+            Some("grk") | Some("grok") => crate::source::TargetModel::Grok,
+            Some(_) => {
+                return Err(RouteError {
+                    status: axum::http::StatusCode::BAD_REQUEST,
+                    message: "video status provider must be grk or min",
+                })
+            }
+        };
+        return Ok(provider::convert(target, upstream_path, uri, body));
     }
 
     if matches!(upstream_path.as_str(), "responses" | "responses/compact")
@@ -112,6 +123,103 @@ pub fn route_to_target(
         let mut routed = provider::convert(target, "responses".to_string(), uri, body);
         routed.response_mode = response_mode;
         return Ok(routed);
+    }
+
+    if upstream_path == "audio/speech" && *method == Method::POST {
+        provider::validate_provider_prefix_in_body(&body)?;
+        let model_id = serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("model")
+                    .and_then(|model| model.as_str())
+                    .map(str::to_string)
+            })
+            .filter(|model| !model.trim().is_empty())
+            .ok_or(RouteError {
+                status: axum::http::StatusCode::BAD_REQUEST,
+                message: "audio speech model is required",
+            })?;
+        let Some((target, _upstream_model)) = provider::explicit_provider_model(&model_id) else {
+            return Err(RouteError {
+                status: axum::http::StatusCode::BAD_REQUEST,
+                message:
+                    "audio speech model must use an explicit provider prefix, such as cmp:model-id",
+            });
+        };
+        if target != crate::source::TargetModel::Compatible {
+            return Err(RouteError {
+                status: axum::http::StatusCode::BAD_REQUEST,
+                message:
+                    "text-to-speech is supported only by compatible Qwen Model Studio accounts",
+            });
+        }
+        return Ok(crate::source::RoutedRequest {
+            target,
+            upstream_path,
+            upstream_query: None,
+            upstream_body: body,
+            response_mode: crate::source::ResponseMode::Passthrough,
+        });
+    }
+
+    if upstream_path == "audio/transcriptions" && *method == Method::POST {
+        let model_id = audio::model_from_multipart(headers, &body)?;
+        let Some((target, _upstream_model)) = provider::explicit_provider_model(&model_id) else {
+            return Err(RouteError {
+                status: axum::http::StatusCode::BAD_REQUEST,
+                message: "audio transcription model must use an explicit provider prefix, such as cmp:model-id",
+            });
+        };
+        if target != crate::source::TargetModel::Compatible {
+            return Err(RouteError {
+                status: axum::http::StatusCode::BAD_REQUEST,
+                message:
+                    "speech recognition is supported only by compatible Qwen Model Studio accounts",
+            });
+        }
+        return Ok(crate::source::RoutedRequest {
+            target,
+            upstream_path,
+            upstream_query: None,
+            upstream_body: body,
+            response_mode: crate::source::ResponseMode::Passthrough,
+        });
+    }
+
+    if upstream_path == "realtime" && *method == Method::GET {
+        let model_id = uri
+            .query()
+            .and_then(|query| {
+                url::form_urlencoded::parse(query.as_bytes())
+                    .find(|(name, _)| name == "model")
+                    .map(|(_, value)| value.into_owned())
+            })
+            .filter(|model| !model.trim().is_empty())
+            .ok_or(RouteError {
+                status: axum::http::StatusCode::BAD_REQUEST,
+                message: "realtime model is required in the query string",
+            })?;
+        let Some((target, _upstream_model)) = provider::explicit_provider_model(&model_id) else {
+            return Err(RouteError {
+                status: axum::http::StatusCode::BAD_REQUEST,
+                message:
+                    "realtime model must use an explicit provider prefix, such as cmp:model-id",
+            });
+        };
+        if target != crate::source::TargetModel::Compatible {
+            return Err(RouteError {
+                status: axum::http::StatusCode::BAD_REQUEST,
+                message: "realtime is supported only by compatible Qwen Model Studio accounts",
+            });
+        }
+        return Ok(crate::source::RoutedRequest {
+            target,
+            upstream_path,
+            upstream_query: uri.query().map(str::to_string),
+            upstream_body: body,
+            response_mode: crate::source::ResponseMode::Passthrough,
+        });
     }
 
     if (upstream_path == "images/generations" || upstream_path == "videos/generations")
@@ -205,6 +313,202 @@ pub(crate) fn model_doc() {}
 )]
 #[allow(dead_code)]
 pub(crate) fn responses_create_doc() {}
+
+/// Transcribes multipart audio through an explicitly configured Qwen Model Studio account.
+#[utoipa::path(
+    post,
+    path = "/v1/audio/transcriptions",
+    request_body(
+        content = crate::source::openapi::AudioTranscriptionRequest,
+        content_type = "multipart/form-data",
+        description = "Multipart audio, model, and optional transcription settings. Repeated timestamp_granularities[] accepts segment and/or word with verbose_json and defaults to segment. The complete request is subject to request_body_limit_enabled and max_request_body_bytes; the default maximum is 16 MiB including multipart framing."
+    ),
+    security(("bearer_auth" = [])),
+    responses(
+        (
+            status = 200,
+            description = "JSON or verbose JSON, plain text, SRT, VTT, or gateway transcription SSE events",
+            content(
+                (crate::source::openapi::AudioTranscriptionResponse = "application/json"),
+                (String = "text/plain"),
+                (String = "text/vtt"),
+                (String = "text/event-stream")
+            )
+        ),
+        (
+            status = 400,
+            description = "Invalid input, unsupported target, or an input-token policy that cannot measure multipart audio",
+            body = crate::source::openapi::OpenAiErrorResponse
+        ),
+        (
+            status = 429,
+            description = "Managed API-key request quota or request limit was exceeded",
+            body = crate::source::openapi::OpenAiErrorResponse
+        ),
+        (
+            status = 503,
+            description = "No enabled Qwen Model Studio account offers the selected ASR model",
+            body = crate::source::openapi::OpenAiErrorResponse
+        ),
+        (
+            status = 401,
+            description = "Missing or invalid gateway API key",
+            body = crate::source::openapi::OpenAiErrorResponse
+        ),
+        (
+            status = 502,
+            description = "Qwen Model Studio returned an invalid response or provider error",
+            body = crate::source::openapi::OpenAiErrorResponse
+        )
+    )
+)]
+#[allow(dead_code)]
+pub(crate) fn audio_transcriptions_doc() {}
+
+/// Synthesizes speech through an explicitly configured Qwen Model Studio account.
+#[utoipa::path(
+    post,
+    path = "/v1/audio/speech",
+    request_body(
+        content = crate::source::openapi::AudioSpeechRequest,
+        content_type = "application/json",
+        description = "OpenAI-compatible speech request; response_format supports mp3, opus, wav, or pcm"
+    ),
+    security(("bearer_auth" = [])),
+    responses(
+        (
+            status = 200,
+            description = "Audio bytes in the selected response format, or base64 speech SSE events when stream_format is sse",
+            content(
+                (String = "audio/mpeg"),
+                (String = "audio/opus"),
+                (String = "audio/wav"),
+                (String = "audio/pcm"),
+                (String = "text/event-stream")
+            )
+        ),
+        (
+            status = 400,
+            description = "Invalid input or unsupported target/model",
+            body = crate::source::openapi::OpenAiErrorResponse
+        ),
+        (
+            status = 429,
+            description = "Managed API-key request quota or request limit was exceeded",
+            body = crate::source::openapi::OpenAiErrorResponse
+        ),
+        (
+            status = 503,
+            description = "No enabled Qwen Model Studio account offers the selected TTS model",
+            body = crate::source::openapi::OpenAiErrorResponse
+        ),
+        (
+            status = 401,
+            description = "Missing or invalid gateway API key",
+            body = crate::source::openapi::OpenAiErrorResponse
+        ),
+        (
+            status = 502,
+            description = "Qwen Model Studio returned an invalid response or provider error",
+            body = crate::source::openapi::OpenAiErrorResponse
+        )
+    )
+)]
+#[allow(dead_code)]
+pub(crate) fn audio_speech_doc() {}
+
+/// Opens a Qwen Model Studio realtime WebSocket session.
+#[utoipa::path(
+    get,
+    path = "/v1/realtime",
+    params(("model" = String, Query, description = "Explicit provider-prefixed realtime model, such as cmp:qwen-audio-3.0-realtime-plus")),
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 101, description = "WebSocket upgraded; text, binary, and control frames are forwarded bidirectionally"),
+        (status = 400, description = "Invalid model or an input-token policy that cannot measure a realtime session", body = crate::source::openapi::OpenAiErrorResponse),
+        (status = 401, description = "Missing or invalid gateway API key", body = crate::source::openapi::OpenAiErrorResponse),
+        (status = 403, description = "Managed API key does not allow Compatible provider access", body = crate::source::openapi::OpenAiErrorResponse),
+        (status = 429, description = "Managed API-key request quota or request limit was exceeded", body = crate::source::openapi::OpenAiErrorResponse),
+        (status = 503, description = "No enabled Qwen Model Studio account offers the selected realtime model", body = crate::source::openapi::OpenAiErrorResponse),
+        (status = 502, description = "Qwen Model Studio handshake failed", body = crate::source::openapi::OpenAiErrorResponse)
+    )
+)]
+#[allow(dead_code)]
+pub(crate) fn realtime_doc() {}
+
+/// Generates images through the selected Grok or MiniMax media adapter.
+#[utoipa::path(
+    post,
+    path = "/v1/images/generations",
+    request_body(
+        content = crate::source::openapi::MediaGenerationRequest,
+        content_type = "application/json",
+        description = "The explicit `grk:` or `min:` model prefix selects the adapter. Grok image generation requires `grok-imagine-image-2.0`; MiniMax supports its documented H3 image and legacy image models. Provider-specific top-level fields are passed to that adapter. MiniMax H3 image models may return SSE when `stream=true`."
+    ),
+    security(("bearer_auth" = [])),
+    responses(
+        (
+            status = 200,
+            description = "Generated images as JSON, or MiniMax H3 image generation events as SSE",
+            content(
+                (crate::source::openapi::ImageGenerationResponse = "application/json"),
+                (String = "text/event-stream")
+            )
+        ),
+        (status = 400, description = "Invalid request, unsupported provider, or model does not support image generation", body = crate::source::openapi::OpenAiErrorResponse),
+        (status = 401, description = "Missing or invalid gateway API key", body = crate::source::openapi::OpenAiErrorResponse),
+        (status = 403, description = "Managed API key does not allow access to the selected provider", body = crate::source::openapi::OpenAiErrorResponse),
+        (status = 429, description = "Managed API-key request quota or request limit was exceeded", body = crate::source::openapi::OpenAiErrorResponse),
+        (status = 503, description = "No enabled account is available for the selected provider", body = crate::source::openapi::OpenAiErrorResponse),
+        (status = 502, description = "The provider returned an invalid response or upstream error", body = crate::source::openapi::OpenAiErrorResponse)
+    )
+)]
+#[allow(dead_code)]
+pub(crate) fn image_generations_doc() {}
+
+/// Starts a provider-specific video generation task through Grok or MiniMax.
+#[utoipa::path(
+    post,
+    path = "/v1/videos/generations",
+    request_body(
+        content = crate::source::openapi::MediaGenerationRequest,
+        content_type = "application/json",
+        description = "The explicit `grk:` or `min:` model prefix selects the adapter. Grok Imagine Video and MiniMax H3/legacy models have different input fields and model-specific constraints; MiniMax H3 V2 accepts a multimodal `content` array and returns an asynchronous task."
+    ),
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, description = "Queued provider task with a gateway task ID and status URL", body = crate::source::openapi::VideoTaskResponse),
+        (status = 400, description = "Invalid request, unsupported provider, or model does not support video generation", body = crate::source::openapi::OpenAiErrorResponse),
+        (status = 401, description = "Missing or invalid gateway API key", body = crate::source::openapi::OpenAiErrorResponse),
+        (status = 403, description = "Managed API key does not allow access to the selected provider", body = crate::source::openapi::OpenAiErrorResponse),
+        (status = 429, description = "Managed API-key request quota or request limit was exceeded", body = crate::source::openapi::OpenAiErrorResponse),
+        (status = 503, description = "No enabled account is available for the selected provider", body = crate::source::openapi::OpenAiErrorResponse),
+        (status = 502, description = "The provider returned an invalid task response or upstream error", body = crate::source::openapi::OpenAiErrorResponse)
+    )
+)]
+#[allow(dead_code)]
+pub(crate) fn video_generations_doc() {}
+
+/// Reads a task created by a provider-specific video generation adapter.
+#[utoipa::path(
+    get,
+    path = "/v1/videos/{task_id}",
+    params(
+        ("task_id" = String, Path, description = "Provider task ID returned by `/v1/videos/generations`"),
+        ("provider" = Option<String>, Query, description = "Use `grk` or `grok` for Grok tasks; omitted, `min`, or `minimax` selects MiniMax")
+    ),
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, description = "Normalized task state and generated video URL after completion", body = crate::source::openapi::VideoTaskResponse),
+        (status = 400, description = "Invalid task ID or unsupported provider hint", body = crate::source::openapi::OpenAiErrorResponse),
+        (status = 401, description = "Missing or invalid gateway API key", body = crate::source::openapi::OpenAiErrorResponse),
+        (status = 403, description = "Managed API key does not allow access to the selected provider", body = crate::source::openapi::OpenAiErrorResponse),
+        (status = 404, description = "Task was not found for an enabled account", body = crate::source::openapi::OpenAiErrorResponse),
+        (status = 502, description = "The provider returned an invalid status response or upstream error", body = crate::source::openapi::OpenAiErrorResponse)
+    )
+)]
+#[allow(dead_code)]
+pub(crate) fn video_status_doc() {}
 
 #[cfg(test)]
 mod tests {
@@ -699,6 +1003,8 @@ mod tests {
     #[test]
     fn ac_007_rejects_media_requests_for_providers_without_media_adapters() {
         for (path, model) in [
+            ("/v1/images/generations", "cod:gpt-5.4"),
+            ("/v1/videos/generations", "cod:gpt-5.4"),
             ("/v1/images/generations", "gem:gemini-2.5-pro"),
             ("/v1/videos/generations", "agw:gemini-3-pro"),
             ("/v1/images/generations", "ctm:workhorse"),
@@ -799,5 +1105,120 @@ mod tests {
         .unwrap();
         assert_eq!(status.target, crate::source::TargetModel::MiniMax);
         assert_eq!(status.upstream_path, "videos/task_123");
+    }
+
+    #[test]
+    fn ac_002_routes_qwen_compatible_audio_from_json_multipart_and_query_models() {
+        let tts_uri: Uri = "/v1/audio/speech".parse().unwrap();
+        let tts = route_to_target(
+            "/v1/audio/speech",
+            &tts_uri,
+            &Method::POST,
+            &HeaderMap::new(),
+            Bytes::from_static(
+                br#"{"model":"cmp:qwen-audio-3.0-tts-plus","input":"hello","voice":"longan"}"#,
+            ),
+        )
+        .unwrap();
+        assert_eq!(tts.target, crate::source::TargetModel::Compatible);
+        assert_eq!(tts.upstream_path, "audio/speech");
+        let tts_body: serde_json::Value = serde_json::from_slice(&tts.upstream_body).unwrap();
+        assert_eq!(tts_body["model"], "cmp:qwen-audio-3.0-tts-plus");
+
+        let boundary = "mock-audio-boundary";
+        let multipart = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ncmp:qwen-audio-3.0-asr-flash\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFFmock-audio\r\n--{boundary}--\r\n"
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}")
+                .parse()
+                .unwrap(),
+        );
+        let asr_uri: Uri = "/v1/audio/transcriptions".parse().unwrap();
+        let asr = route_to_target(
+            "/v1/audio/transcriptions",
+            &asr_uri,
+            &Method::POST,
+            &headers,
+            Bytes::from(multipart),
+        )
+        .unwrap();
+        assert_eq!(asr.target, crate::source::TargetModel::Compatible);
+        assert_eq!(asr.upstream_path, "audio/transcriptions");
+
+        let realtime_uri: Uri =
+            "/v1/realtime?model=cmp%3Aqwen-audio-3.0-realtime-plus&temperature=0.2"
+                .parse()
+                .unwrap();
+        let realtime = route_to_target(
+            "/v1/realtime",
+            &realtime_uri,
+            &Method::GET,
+            &HeaderMap::new(),
+            Bytes::new(),
+        )
+        .unwrap();
+        assert_eq!(realtime.target, crate::source::TargetModel::Compatible);
+        assert_eq!(realtime.upstream_path, "realtime");
+        assert_eq!(
+            realtime.upstream_query.as_deref(),
+            Some("model=cmp%3Aqwen-audio-3.0-realtime-plus&temperature=0.2")
+        );
+    }
+
+    #[test]
+    fn ac_007_compatible_models_do_not_gain_unimplemented_image_or_video_adapters() {
+        for (path, model) in [
+            ("/v1/images/generations", "cmp:qwen-audio-3.0-tts-plus"),
+            ("/v1/videos/generations", "cmp:qwen-audio-3.0-realtime-plus"),
+        ] {
+            let uri: Uri = path.parse().unwrap();
+            let body = serde_json::json!({"model":model,"prompt":"mock"});
+            let error = route_to_target(
+                path,
+                &uri,
+                &Method::POST,
+                &HeaderMap::new(),
+                Bytes::from(serde_json::to_vec(&body).unwrap()),
+            )
+            .unwrap_err();
+            assert_eq!(error.status, axum::http::StatusCode::BAD_REQUEST);
+            assert!(error.message.contains("image or video"));
+        }
+    }
+
+    #[test]
+    fn ac_007_video_status_provider_hint_routes_to_grok_or_minimax() {
+        for (uri_text, expected) in [
+            (
+                "/v1/videos/request_123?provider=grk",
+                crate::source::TargetModel::Grok,
+            ),
+            ("/v1/videos/task_123", crate::source::TargetModel::MiniMax),
+        ] {
+            let uri: Uri = uri_text.parse().unwrap();
+            let routed = route_to_target(
+                uri.path(),
+                &uri,
+                &Method::GET,
+                &HeaderMap::new(),
+                Bytes::new(),
+            )
+            .unwrap();
+            assert_eq!(routed.target, expected);
+        }
+
+        let uri: Uri = "/v1/videos/request_123?provider=unknown".parse().unwrap();
+        let error = route_to_target(
+            uri.path(),
+            &uri,
+            &Method::GET,
+            &HeaderMap::new(),
+            Bytes::new(),
+        )
+        .unwrap_err();
+        assert_eq!(error.status, axum::http::StatusCode::BAD_REQUEST);
     }
 }

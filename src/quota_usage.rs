@@ -281,6 +281,7 @@ pub(crate) enum PreparedProtocol {
     ChatCompletions,
     AnthropicMessages,
     GoogleGenerateContent,
+    Realtime,
 }
 
 fn positive(value: &Value, key: &str) -> Option<u64> {
@@ -442,7 +443,11 @@ pub(crate) fn prepared_bounds_for_protocol(
     };
     Ok(PreparedBounds {
         input_upper_bound: assessment.upper_bound_tokens,
-        input_measurable: assessment.complete && !multiple && !hosted_google_tools && !asynchronous,
+        input_measurable: protocol != PreparedProtocol::Realtime
+            && assessment.complete
+            && !multiple
+            && !hosted_google_tools
+            && !asynchronous,
         output_upper_bound: output,
     })
 }
@@ -941,5 +946,17 @@ mod tests {
             true,
         );
         assert_eq!(usage.input_tokens, Some(33));
+    }
+
+    #[test]
+    fn ac_010_realtime_has_no_guessed_token_bounds_for_strict_quotas() {
+        let bounds = prepared_bounds_for_protocol(
+            "compatible",
+            &json!({"model":"qwen-audio-3.0-realtime-plus","input_audio_buffer":{}}),
+            PreparedProtocol::Realtime,
+        )
+        .unwrap();
+        assert!(!bounds.input_measurable);
+        assert_eq!(bounds.output_upper_bound, None);
     }
 }

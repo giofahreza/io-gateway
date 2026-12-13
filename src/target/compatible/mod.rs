@@ -2,5 +2,6 @@
 pub mod accounts;
 pub mod admin;
 pub mod api;
+pub mod audio;
 pub mod cloud_auth;
 pub mod quota;

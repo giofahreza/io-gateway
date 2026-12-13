@@ -94,10 +94,11 @@ pub(crate) fn policy_metrics(
     let model = raw["model"].as_str()?;
     let accounts = state.compatible_accounts.lock().unwrap().clone();
     let mut result = None;
-    for account in accounts
-        .iter()
-        .filter(|a| a.enabled && a.models.iter().any(|m| m == model))
-    {
+    for account in accounts.iter().filter(|a| {
+        a.enabled
+            && a.service != super::accounts::Service::QwenModelStudio
+            && a.models.iter().any(|m| m == model)
+    }) {
         if let Ok((_, payload, _)) = prepare(account, path, &raw, model) {
             let metrics = crate::prompt_metrics_from_request_value(&payload);
             result = Some(match result {
@@ -140,10 +141,19 @@ pub async fn dispatch(
     let accounts = super::accounts::candidate_accounts(&state, model);
     if accounts.is_empty() {
         crate::release_api_key_budget_before_dispatch(&state);
+        let message = if super::accounts::has_qwen_model_studio_account(&state, model) {
+            "Qwen Model Studio Compatible accounts support Qwen Audio endpoints only"
+        } else {
+            "No enabled compatible account offers this model"
+        };
         return error(
             &state,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "No enabled compatible account offers this model",
+            if super::accounts::has_qwen_model_studio_account(&state, model) {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            },
+            message,
         );
     }
     for (index, account) in accounts.iter().enumerate() {

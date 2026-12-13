@@ -95,7 +95,7 @@ fn account(state: &crate::AppState, file: &str) -> Option<CompatibleAccount> {
         .lock()
         .unwrap()
         .iter()
-        .find(|a| a.file_name.as_deref() == Some(file) && a.service != Service::Custom)
+        .find(|a| a.file_name.as_deref() == Some(file) && a.service.is_qwen_cloud())
         .cloned()
 }
 

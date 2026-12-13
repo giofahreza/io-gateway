@@ -14,6 +14,11 @@ use utoipa_swagger_ui::Config;
 
 #[derive(OpenApi)]
 #[openapi(
+    info(
+        title = "IO Gateway API",
+        version = "0.1.0",
+        description = "OpenAI-compatible gateway APIs. Qwen Audio is available only through an explicitly configured Qwen Model Studio Compatible account, using exact `cmp:` model IDs and the matching `endpoint_support` capability in `/v1/models`. Managed API-key request quotas apply to ASR, TTS, and realtime; ASR and realtime fail closed when strict input-token policies require unmeasurable audio input. See [Qwen Model Studio Audio](docs/qwen-model-studio-audio.md) for account setup, conversions, quota behavior, and the Alibaba references: [ASR HTTP API](https://help.aliyun.com/en/model-studio/qwen-audio-asr-http-api), [TTS HTTP API](https://help.aliyun.com/en/model-studio/qwen-audio-tts-http-api), and [realtime WebSocket API](https://help.aliyun.com/en/model-studio/audio-realtime-websocket-access). Image and video generation are provider-specific adapters selected by explicit `grk:` or `min:` model prefixes. See the current xAI [image generation guide](https://docs.grok.com/developers/model-capabilities/images/generation.md), [video generation guide](https://docs.grok.com/developers/model-capabilities/video/generation.md), and [video REST API reference](https://docs.grok.com/developers/rest-api-reference/inference/videos.md), as well as the [MiniMax H3 image API](https://platform.minimax.io/docs/api-reference/image-generation-h3-generations.md) and [H3 video API](https://platform.minimax.io/docs/api-reference/video-generation-v2-create.md). Model entries expose endpoint capabilities, including whether video task polling is available. The OpenAI Videos API routes `POST /v1/videos` and `GET /v1/videos/{id}/content` are absent because OpenAI's [official deprecations page](https://developers.openai.com/api/docs/deprecations#past-deprecations) records its September 24, 2026 shutdown and no one-to-one replacement. The gateway's `/v1/videos/generations` and `/v1/videos/{task_id}` routes are separate provider-specific adapters."
+    ),
     paths(
         crate::health,
         crate::dashboard_root,
@@ -32,6 +37,12 @@ use utoipa_swagger_ui::Config;
         crate::source::v1::models_doc,
         crate::source::v1::model_doc,
         crate::source::v1::responses_create_doc,
+        crate::source::v1::audio_transcriptions_doc,
+        crate::source::v1::audio_speech_doc,
+        crate::source::v1::realtime_doc,
+        crate::source::v1::image_generations_doc,
+        crate::source::v1::video_generations_doc,
+        crate::source::v1::video_status_doc,
         crate::source::codex::models_doc,
         crate::source::codex::responses_doc,
         crate::source::claude::models_doc,
@@ -55,6 +66,17 @@ use utoipa_swagger_ui::Config;
         ToggleCredentialRequest,
         OpenAiModelListResponse,
         OpenAiModel,
+        ModelEndpointSupport,
+        AudioTranscriptionRequest,
+        AudioTranscriptionResponse,
+        AudioTranscriptionSegment,
+        AudioTranscriptionWord,
+        AudioTranscriptionUsage,
+        AudioSpeechRequest,
+        MediaGenerationRequest,
+        ImageGenerationResponse,
+        GeneratedImage,
+        VideoTaskResponse,
         UpstreamModelListResponse,
         UpstreamModel,
         V1ResponsesCreateRequest,
@@ -370,6 +392,145 @@ pub(crate) struct OpenAiModel {
     object: String,
     created: i64,
     owned_by: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    endpoint_support: Option<ModelEndpointSupport>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(crate) struct ModelEndpointSupport {
+    /// True only when an enabled account and model family support this route.
+    #[serde(rename = "audio/transcriptions")]
+    audio_transcriptions: bool,
+    #[serde(rename = "audio/speech")]
+    audio_speech: bool,
+    realtime: bool,
+    #[serde(rename = "images/generations")]
+    image_generation: bool,
+    #[serde(rename = "videos/generations")]
+    video_generation: bool,
+    /// True only when a provider task status adapter exists for this model.
+    #[serde(rename = "videos/{task_id}")]
+    video_task_status: bool,
+}
+
+#[derive(Deserialize, ToSchema)]
+pub(crate) struct AudioTranscriptionRequest {
+    /// Explicit provider-prefixed ASR model, such as `cmp:qwen-audio-3.0-asr-flash`.
+    model: String,
+    /// Uploaded audio or supported video container.
+    #[schema(value_type = String, format = Binary)]
+    file: String,
+    /// BCP-47 language hint passed to Qwen Model Studio.
+    language: Option<String>,
+    /// Optional context to improve recognition of names or domain terms.
+    prompt: Option<String>,
+    /// One of `json`, `text`, `verbose_json`, `srt`, or `vtt`.
+    response_format: Option<String>,
+    /// Repeated `segment` and/or `word` values; requires `verbose_json`. Defaults to `segment`.
+    #[serde(rename = "timestamp_granularities[]")]
+    #[schema(value_type = Vec<String>, example = json!(["segment", "word"]))]
+    timestamp_granularities: Option<Vec<String>>,
+    /// Stream JSON transcription events from the completed ASR result.
+    stream: Option<bool>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(crate) struct AudioTranscriptionResponse {
+    text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    task: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    language: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    duration: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    segments: Option<Vec<AudioTranscriptionSegment>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    words: Option<Vec<AudioTranscriptionWord>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage: Option<AudioTranscriptionUsage>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(crate) struct AudioTranscriptionSegment {
+    id: u64,
+    start: f64,
+    end: f64,
+    text: String,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(crate) struct AudioTranscriptionWord {
+    word: String,
+    start: f64,
+    end: f64,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(crate) struct AudioTranscriptionUsage {
+    #[serde(rename = "type")]
+    kind: String,
+    seconds: f64,
+}
+
+#[derive(Deserialize, ToSchema)]
+pub(crate) struct AudioSpeechRequest {
+    /// Explicit provider-prefixed TTS model, such as `cmp:qwen-audio-3.0-tts-plus`.
+    model: String,
+    /// Text to synthesize; the gateway accepts 1 to 4096 characters.
+    input: String,
+    /// Qwen Model Studio voice name.
+    voice: String,
+    /// One of `mp3`, `opus`, `wav`, or `pcm`.
+    response_format: Option<String>,
+    /// Playback speed from 0.5 through 2.0.
+    speed: Option<f64>,
+    /// Request streaming output.
+    stream: Option<bool>,
+    /// `audio` for audio bytes or `sse` for base64 audio events.
+    stream_format: Option<String>,
+    language: Option<String>,
+    instructions: Option<String>,
+}
+
+/// A provider-prefixed media request. Fields beyond `model` and `prompt` are
+/// adapter-specific and remain top-level fields in the request body.
+#[derive(Deserialize, ToSchema)]
+pub(crate) struct MediaGenerationRequest {
+    /// Explicit provider-prefixed model, such as `min:MiniMax-H3` or `grk:grok-imagine-video-1.5`.
+    model: String,
+    /// Prompt text used by adapters that accept a top-level prompt. MiniMax H3 video also accepts `content`.
+    prompt: Option<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(crate) struct ImageGenerationResponse {
+    created: Option<i64>,
+    model: Option<String>,
+    provider: Option<String>,
+    data: Option<Vec<GeneratedImage>>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(crate) struct GeneratedImage {
+    url: Option<String>,
+    b64_json: Option<String>,
+    revised_prompt: Option<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(crate) struct VideoTaskResponse {
+    id: Option<String>,
+    task_id: Option<String>,
+    object: Option<String>,
+    model: Option<String>,
+    provider: Option<String>,
+    /// Gateway state: queued, in_progress, completed, failed, or cancelled.
+    status: String,
+    provider_status: Option<String>,
+    status_url: Option<String>,
+    url: Option<String>,
+    error: Option<String>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -462,4 +623,76 @@ pub(crate) struct OpenAiErrorBody {
     #[serde(rename = "type")]
     kind: String,
     code: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ac_009_openapi_documents_audio_realtime_and_model_capability_contracts() {
+        let document = ApiDoc::openapi();
+        let description = document.info.description.as_deref().unwrap_or_default();
+        for expected in [
+            "endpoint_support",
+            "request quotas",
+            "qwen-audio-asr-http-api",
+            "qwen-audio-tts-http-api",
+            "audio-realtime-websocket-access",
+            "docs.grok.com/developers/model-capabilities/images/generation.md",
+            "docs.grok.com/developers/model-capabilities/video/generation.md",
+            "docs.grok.com/developers/rest-api-reference/inference/videos.md",
+            "platform.minimax.io/docs/api-reference/image-generation-h3-generations.md",
+            "platform.minimax.io/docs/api-reference/video-generation-v2-create.md",
+            "2026",
+            "/v1/videos/{id}/content",
+        ] {
+            assert!(description.contains(expected), "missing {expected}");
+        }
+        for path in [
+            "/v1/audio/transcriptions",
+            "/v1/audio/speech",
+            "/v1/realtime",
+            "/v1/images/generations",
+            "/v1/videos/generations",
+            "/v1/videos/{task_id}",
+        ] {
+            assert!(document.paths.paths.contains_key(path), "missing {path}");
+        }
+        let schemas = &document.components.as_ref().unwrap().schemas;
+        for schema in [
+            "AudioTranscriptionRequest",
+            "AudioTranscriptionResponse",
+            "AudioTranscriptionWord",
+            "AudioTranscriptionUsage",
+            "AudioSpeechRequest",
+            "MediaGenerationRequest",
+            "ImageGenerationResponse",
+            "VideoTaskResponse",
+            "ModelEndpointSupport",
+        ] {
+            assert!(schemas.contains_key(schema), "missing {schema} schema");
+        }
+        let transcription_request =
+            serde_json::to_value(&schemas["AudioTranscriptionRequest"]).unwrap();
+        assert!(transcription_request["properties"]["timestamp_granularities[]"].is_object());
+        let transcription_response =
+            serde_json::to_value(&schemas["AudioTranscriptionResponse"]).unwrap();
+        assert!(transcription_response["properties"]["words"].is_object());
+        assert!(transcription_response["properties"]["usage"].is_object());
+        let word_schema = serde_json::to_value(&schemas["AudioTranscriptionWord"]).unwrap();
+        assert!(word_schema["properties"]["word"].is_object());
+        assert!(word_schema["properties"]["start"].is_object());
+        assert!(word_schema["properties"]["end"].is_object());
+        let usage_schema = serde_json::to_value(&schemas["AudioTranscriptionUsage"]).unwrap();
+        assert!(usage_schema["properties"]["type"].is_object());
+        assert!(usage_schema["properties"]["seconds"].is_object());
+        let serialized = serde_json::to_string(&document).unwrap();
+        assert!(serialized.contains("16 MiB including multipart framing"));
+        assert!(serialized.contains("timestamp_granularities[]"));
+        assert!(serialized.contains("AudioTranscriptionWord"));
+        assert!(serialized.contains("AudioTranscriptionUsage"));
+        assert!(serialized.contains("videos/{task_id}"));
+        assert!(serialized.contains("MiniMax H3 V2"));
+    }
 }

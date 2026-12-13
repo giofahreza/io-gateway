@@ -83,8 +83,37 @@ pub fn resolve(path: &str, method: &Method) -> Result<String, RouteError> {
             })
         };
     }
+    if matches!(
+        upstream_path.as_str(),
+        "audio/transcriptions" | "audio/speech"
+    ) {
+        return if *method == Method::POST {
+            Ok(upstream_path)
+        } else {
+            Err(RouteError {
+                status: StatusCode::METHOD_NOT_ALLOWED,
+                message: "method not allowed for v1 audio endpoint",
+            })
+        };
+    }
+    if upstream_path == "realtime" {
+        return if *method == Method::GET {
+            Ok(upstream_path)
+        } else {
+            Err(RouteError {
+                status: StatusCode::METHOD_NOT_ALLOWED,
+                message: "method not allowed for v1 realtime endpoint",
+            })
+        };
+    }
     if let Some(task_id) = upstream_path.strip_prefix("videos/") {
-        return if !task_id.is_empty() && !task_id.contains('/') && *method == Method::GET {
+        if task_id.is_empty() || task_id.contains('/') {
+            return Err(RouteError {
+                status: StatusCode::NOT_FOUND,
+                message: "v1 endpoint not found",
+            });
+        }
+        return if *method == Method::GET {
             Ok(upstream_path)
         } else {
             Err(RouteError {
@@ -111,5 +140,72 @@ mod tests {
             assert_eq!(error.status, StatusCode::NOT_IMPLEMENTED);
             assert!(error.message.contains("responses are not stored"));
         }
+    }
+
+    #[test]
+    fn ac_001_resolves_audio_routes_and_realtime_upgrade_path() {
+        assert_eq!(
+            resolve("/v1/audio/transcriptions", &Method::POST).unwrap(),
+            "audio/transcriptions"
+        );
+        assert_eq!(
+            resolve("/v1/audio/speech", &Method::POST).unwrap(),
+            "audio/speech"
+        );
+        assert_eq!(resolve("/v1/realtime", &Method::GET).unwrap(), "realtime");
+        assert_eq!(
+            resolve("/v1/audio/speech", &Method::GET)
+                .unwrap_err()
+                .status,
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+        assert_eq!(
+            resolve("/v1/audio/transcriptions", &Method::GET)
+                .unwrap_err()
+                .status,
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+        assert_eq!(
+            resolve("/v1/realtime", &Method::POST).unwrap_err().status,
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+        assert_eq!(
+            resolve("/v1/audio/unknown", &Method::POST)
+                .unwrap_err()
+                .status,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            resolve("/v1/realtime/session", &Method::GET)
+                .unwrap_err()
+                .status,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[test]
+    fn ac_001_does_not_claim_the_shutdown_openai_videos_api() {
+        assert_eq!(
+            resolve("/v1/videos", &Method::POST).unwrap_err().status,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            resolve("/v1/videos/video_123/content", &Method::GET)
+                .unwrap_err()
+                .status,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            resolve("/v1/videos/video_123/content", &Method::POST)
+                .unwrap_err()
+                .status,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            resolve("/v1/videos/video_123", &Method::POST)
+                .unwrap_err()
+                .status,
+            StatusCode::METHOD_NOT_ALLOWED
+        );
     }
 }

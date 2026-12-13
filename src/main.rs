@@ -189,6 +189,7 @@ struct AppState {
     minimax_accounts: Arc<Mutex<Vec<target::minimax::accounts::MiniMaxAccount>>>,
     minimax_video_tasks: Arc<Mutex<HashMap<String, target::minimax::media::VideoTaskBinding>>>,
     grok_accounts: Arc<Mutex<Vec<target::grok::accounts::GrokAccount>>>,
+    grok_video_tasks: Arc<Mutex<HashMap<String, target::grok::api::VideoTaskBinding>>>,
     copilot_accounts: Arc<Mutex<Vec<target::copilot::accounts::CopilotAccount>>>,
     claude_accounts: Arc<Mutex<Vec<target::claude::accounts::ClaudeAccount>>>,
     glm_accounts: Arc<Mutex<Vec<target::glm::accounts::GlmAccount>>>,
@@ -238,6 +239,107 @@ struct AppState {
     /// enables or edits a policy. SQLite remains authoritative across
     /// restarts and other gateway processes.
     codex_reset_credit_wake: Arc<tokio::sync::Notify>,
+}
+
+#[cfg(test)]
+fn test_app_state() -> AppState {
+    test_app_state_with_auth_dir(None)
+}
+
+#[cfg(test)]
+fn test_app_state_with_auth_dir(auth_dir: Option<String>) -> AppState {
+    let cfg = Config {
+        listen: "127.0.0.1:0".into(),
+        upstream_base: "http://127.0.0.1:1".into(),
+        proxy_api_key: "integration-test-key".into(),
+        tokens: Vec::new(),
+        auth_dir,
+        disabled_files: None,
+        admin_auth: admin_auth::AdminAuthConfig::default(),
+        oauth: target::oauth::OAuthConfig::default(),
+        model_name_overrides: ModelNameOverrides::default(),
+        codex_reset_credit_app_server: CodexResetCreditAppServerConfig::default(),
+        request_body_limit_enabled: true,
+        max_request_body_bytes: default_max_request_body_bytes(),
+        max_concurrent_requests: default_max_concurrent_requests(),
+        trusted_proxy: false,
+        history_retention_days: default_history_retention_days(),
+        history_max_entries: default_history_max_entries(),
+        upstream_connect_timeout_seconds: default_upstream_connect_timeout_seconds(),
+        upstream_read_timeout_seconds: default_upstream_read_timeout_seconds(),
+        upstream_first_event_timeout_seconds: default_upstream_first_event_timeout_seconds(),
+    };
+    let (persistence_tx, _persistence_rx) = mpsc::channel();
+    AppState {
+        cfg: Arc::new(cfg),
+        config_path: PathBuf::from("integration-test-config.json"),
+        model_name_overrides: Arc::new(Mutex::new(ModelNameOverrides::default())),
+        rr: Arc::new(Mutex::new(0)),
+        agw_rr: Arc::new(Mutex::new(0)),
+        gemini_rr: Arc::new(Mutex::new(0)),
+        qwen_rr: Arc::new(Mutex::new(0)),
+        deepseek_rr: Arc::new(Mutex::new(0)),
+        minimax_rr: Arc::new(Mutex::new(0)),
+        grok_rr: Arc::new(Mutex::new(0)),
+        copilot_rr: Arc::new(Mutex::new(0)),
+        claude_rr: Arc::new(Mutex::new(0)),
+        glm_rr: Arc::new(Mutex::new(0)),
+        compatible_rr: Arc::new(Mutex::new(0)),
+        custom_model_rr: Arc::new(Mutex::new(HashMap::new())),
+        client: reqwest::Client::builder().build().unwrap(),
+        tokens: Arc::new(Mutex::new(Vec::new())),
+        agw_accounts: Arc::new(Mutex::new(Vec::new())),
+        gemini_accounts: Arc::new(Mutex::new(Vec::new())),
+        qwen_accounts: Arc::new(Mutex::new(Vec::new())),
+        deepseek_accounts: Arc::new(Mutex::new(Vec::new())),
+        minimax_accounts: Arc::new(Mutex::new(Vec::new())),
+        minimax_video_tasks: Arc::new(Mutex::new(HashMap::new())),
+        grok_accounts: Arc::new(Mutex::new(Vec::new())),
+        grok_video_tasks: Arc::new(Mutex::new(HashMap::new())),
+        copilot_accounts: Arc::new(Mutex::new(Vec::new())),
+        claude_accounts: Arc::new(Mutex::new(Vec::new())),
+        glm_accounts: Arc::new(Mutex::new(Vec::new())),
+        compatible_accounts: Arc::new(Mutex::new(Vec::new())),
+        qwen_cloud_pending: Arc::new(Mutex::new(HashMap::new())),
+        custom_models: Arc::new(Mutex::new(Vec::new())),
+        stats: Arc::new(Mutex::new(UsageStats::default())),
+        persisted_stats: Arc::new(Mutex::new(StatsStore::default())),
+        quota_cache: Arc::new(Mutex::new(Vec::new())),
+        agw_quota_cache: Arc::new(Mutex::new(HashMap::new())),
+        gemini_quota_cache: Arc::new(Mutex::new(HashMap::new())),
+        qwen_quota_cache: Arc::new(Mutex::new(HashMap::new())),
+        minimax_quota_cache: Arc::new(Mutex::new(HashMap::new())),
+        deepseek_quota_cache: Arc::new(Mutex::new(HashMap::new())),
+        claude_quota_cache: Arc::new(Mutex::new(HashMap::new())),
+        glm_quota_cache: Arc::new(Mutex::new(HashMap::new())),
+        quota_snapshots: Arc::new(Mutex::new(HashMap::new())),
+        oauth_pending: Arc::new(Mutex::new(HashMap::new())),
+        agw_oauth_pending: Arc::new(Mutex::new(HashMap::new())),
+        gemini_oauth_pending: Arc::new(Mutex::new(HashMap::new())),
+        qwen_oauth_pending: Arc::new(Mutex::new(HashMap::new())),
+        grok_oauth_pending: Arc::new(Mutex::new(HashMap::new())),
+        copilot_oauth_pending: Arc::new(Mutex::new(HashMap::new())),
+        claude_oauth_pending: Arc::new(Mutex::new(HashMap::new())),
+        admin_sessions: Arc::new(Mutex::new(HashMap::new())),
+        admin_login_attempts: Arc::new(Mutex::new(HashMap::new())),
+        api_key_registry: ApiKeyRegistry::new(api_keys::ApiKeyStore::default()),
+        api_key_last_used: Arc::new(Mutex::new(HashMap::new())),
+        request_api_key_id: None,
+        request_user_prompt_id: None,
+        request_source_api: SourceApi::V1,
+        request_api_key_budget: None,
+        request_api_key_audit: None,
+        request_api_key_quota: None,
+        internal_proxy_secret: Arc::new("test-internal-proxy-secret".into()),
+        notification_settings: Arc::new(Mutex::new(notifications::NotificationSettings::default())),
+        account_routing: Arc::new(Mutex::new(AccountRoutingSettings::default())),
+        account_labels: Arc::new(Mutex::new(HashMap::new())),
+        disabled: Arc::new(Mutex::new(HashSet::new())),
+        persistence_tx,
+        account_router: Arc::new(Mutex::new(HashMap::new())),
+        account_refresh_locks: Arc::new(Mutex::new(HashMap::new())),
+        codex_reset_credit_wake: Arc::new(tokio::sync::Notify::new()),
+    }
 }
 
 /// Optional peer information for the administrator login limiter.
@@ -2572,6 +2674,7 @@ async fn main() {
         grok_accounts: Arc::new(Mutex::new(grok_accounts)),
         minimax_accounts: Arc::new(Mutex::new(minimax_accounts)),
         minimax_video_tasks: Arc::new(Mutex::new(HashMap::new())),
+        grok_video_tasks: Arc::new(Mutex::new(HashMap::new())),
         copilot_accounts: Arc::new(Mutex::new(copilot_accounts)),
         claude_accounts: Arc::new(Mutex::new(claude_accounts)),
         glm_accounts: Arc::new(Mutex::new(glm_accounts)),
@@ -2622,182 +2725,183 @@ async fn main() {
     backfill_last_error_messages_from_history(&state);
     sync_usage_stats(&state);
 
-    let app = Router::new()
-        .route("/health", any(health))
-        .route(
-            "/assets/compatible.js",
-            axum::routing::get(|| async {
-                (
-                    [
-                        ("content-type", "text/javascript; charset=utf-8"),
-                        ("cache-control", "no-store"),
-                    ],
-                    include_str!("target/compatible/dashboard.js"),
-                )
-            }),
-        )
-        .route("/ready", any(ready))
-        .route("/favicon.ico", any(favicon_route))
-        .route("/", any(dashboard_root))
-        .route("/dashboard", any(dashboard))
-        .route("/admin/session", any(admin_session_route))
-        .route("/admin/login", any(admin_login_route))
-        .route("/admin/logout", any(admin_logout_route))
-        .route("/admin/api-keys", any(admin_api_keys_route))
-        .route("/admin/api-keys/quotas", any(admin_api_key_quotas_route))
-        .route("/admin/api-keys/create", any(admin_api_keys_create_route))
-        .route("/admin/api-keys/access", any(admin_api_keys_access_route))
-        .route("/admin/api-keys/revoke", any(admin_api_keys_revoke_route))
-        .route(
-            "/admin/model-name-overrides",
-            any(admin_model_name_overrides_route),
-        )
-        .route(
-            "/admin/claude/reset-credit-automation",
-            any(admin_claude_reset_credit_automation_route),
-        )
-        .route(
-            "/admin/codex/reset-credit-automation",
-            any(admin_codex_reset_credit_automation_route),
-        )
-        .route(
-            "/admin/codex/reset-credit-readiness",
-            axum::routing::get(admin_codex_reset_credit_readiness_route),
-        )
-        .route(
-            "/admin/codex/reset-credit-review",
-            axum::routing::post(admin_codex_reset_credit_review_route),
-        )
-        .route("/admin/account-routing", any(admin_account_routing_route))
-        .route(
-            "/admin/account-labels",
-            axum::routing::get(admin_account_labels_get).post(admin_account_labels_post),
-        )
-        .route(
-            "/admin/account-routing/priority",
-            any(admin_account_routing_priority_route),
-        )
-        .route("/admin/test-api", any(admin_test_api_route))
-        .route("/dashboard.json", any(dashboard_json))
-        .route("/dashboard/snapshot.json", any(dashboard_snapshot_route))
-        .route("/quota.json", any(quota_json_route))
-        .route("/models/refresh", any(model_catalog_refresh_route))
-        .route(
-            "/codex/rate-limit-reset-credit/consume",
-            post(codex_rate_limit_reset_consume_route),
-        )
-        .route(
-            "/claude/rate-limit-reset-credit/consume",
-            post(claude_rate_limit_reset_consume_route),
-        )
-        .route("/credentials/delete", any(delete_credential_route))
-        .route("/credentials/toggle", any(toggle_credential_route))
-        .route("/login/codex/start", any(login_start_route))
-        .route("/login/codex/submit", any(login_submit_route))
-        .route("/agw/accounts.json", any(agw_accounts_route))
-        .route("/agw/quota.json", any(agw_quota_json_route))
-        .route("/login/antigravity/start", any(agw_login_start_route))
-        .route("/login/antigravity/submit", any(agw_login_submit_route))
-        .route("/gemini/accounts.json", any(gemini_accounts_route))
-        .route("/gemini/quota.json", any(gemini_quota_json_route))
-        .route("/minimax/quota.json", any(minimax_quota_json_route))
-        .route("/deepseek/quota.json", any(deepseek_quota_json_route))
-        .route("/login/gemini/start", any(gemini_login_start_route))
-        .route("/login/gemini/submit", any(gemini_login_submit_route))
-        .route("/qwen/accounts.json", any(qwen_accounts_route))
-        .route("/qwen/quota.json", any(qwen_quota_json_route))
-        .route("/login/qwen/start", any(qwen_login_start_route))
-        .route("/login/qwen/submit", any(qwen_login_submit_route))
-        .route("/login/qwen/status", any(qwen_login_status_route))
-        .route("/login/:provider/callback", any(oauth_login_callback_route))
-        .route("/deepseek/accounts.json", any(deepseek_accounts_route))
-        .route("/login/deepseek/start", any(deepseek_login_start_route))
-        .route("/grok/accounts.json", any(grok_accounts_route))
-        .route("/grok/quota.json", any(grok_quota_route))
-        .route("/login/grok/start", any(grok_login_start_route))
-        .route("/login/grok/submit", any(grok_login_submit_route))
-        .route("/login/grok/status", any(grok_login_status_route))
-        .route("/minimax/accounts.json", any(minimax_accounts_route))
-        .route("/login/minimax/start", any(minimax_login_start_route))
-        .route("/copilot/accounts.json", any(copilot_accounts_route))
-        .route("/copilot/quota.json", any(copilot_quota_json_route))
-        .route("/login/copilot/start", any(copilot_login_start_route))
-        .route("/login/copilot/submit", any(copilot_login_submit_route))
-        .route("/claude/accounts.json", any(claude_accounts_route))
-        .route("/claude/quota.json", any(claude_quota_json_route))
-        .route("/login/claude/start", any(claude_login_start_route))
-        .route("/login/claude/submit", any(claude_login_submit_route))
-        .route("/glm/accounts.json", any(glm_accounts_route))
-        .route(
-            "/compatible/accounts.json",
-            any(target::compatible::admin::accounts),
-        )
-        .route(
-            "/compatible/save",
-            axum::routing::post(target::compatible::admin::save),
-        )
-        .route(
-            "/login/compatible/start",
-            axum::routing::post(target::compatible::admin::save),
-        )
-        .route(
-            "/compatible/discover",
-            axum::routing::post(target::compatible::admin::discover),
-        )
-        .route(
-            "/compatible/quota.json",
-            any(target::compatible::quota::route),
-        )
-        .route(
-            "/compatible/qwen/connect",
-            axum::routing::post(target::compatible::cloud_auth::start),
-        )
-        .route(
-            "/compatible/qwen/status",
-            axum::routing::post(target::compatible::cloud_auth::status),
-        )
-        .route(
-            "/compatible/qwen/disconnect",
-            axum::routing::post(target::compatible::cloud_auth::disconnect),
-        )
-        .route(
-            "/compatible/qwen/cancel",
-            axum::routing::post(target::compatible::cloud_auth::cancel),
-        )
-        .route("/glm/quota.json", any(glm_quota_json_route))
-        .route("/login/glm/start", any(glm_login_start_route))
-        .route("/custom-models.json", any(custom_models_json_route))
-        .route("/custom-models/save", any(custom_models_save_route))
-        .route("/custom-models/delete", any(custom_models_delete_route))
-        .route("/notifications/settings", any(notification_settings_route))
-        .route("/notifications/test", any(notification_test_route))
-        .route("/usage/summary.json", any(usage_summary_route))
-        .route("/usage/mobile.json", any(mobile_usage_route))
-        .route(
-            "/usage/filter-summary.json",
-            any(usage_filter_summary_route),
-        )
-        .route("/usage/history.json", any(usage_history_route))
-        .route(
-            "/usage/user-prompts.json",
-            axum::routing::get(user_prompt_history_route),
-        )
-        .route("/usage/context-history.json", any(context_history_route))
-        .route(
-            "/usage/context-filter-options.json",
-            any(context_filter_options_route),
-        )
-        .route("/temp-files/:name", any(temp_file_route))
-        .route("/docs", any(source::openapi::swagger_ui_redirect))
-        .route("/docs/", any(source::openapi::swagger_ui_root))
-        .route("/docs/*rest", any(source::openapi::swagger_ui_asset))
-        .route("/api-docs/openapi.json", any(source::openapi::openapi_json))
-        .route("/*path", any(proxy))
-        .with_state(state.clone())
-        .layer(request_body_limit_layer(&state.cfg))
-        .layer(tower::limit::ConcurrencyLimitLayer::new(
-            state.cfg.max_concurrent_requests,
-        ));
+    let app = register_public_proxy_routes(
+        Router::new()
+            .route("/health", any(health))
+            .route(
+                "/assets/compatible.js",
+                axum::routing::get(|| async {
+                    (
+                        [
+                            ("content-type", "text/javascript; charset=utf-8"),
+                            ("cache-control", "no-store"),
+                        ],
+                        include_str!("target/compatible/dashboard.js"),
+                    )
+                }),
+            )
+            .route("/ready", any(ready))
+            .route("/favicon.ico", any(favicon_route))
+            .route("/", any(dashboard_root))
+            .route("/dashboard", any(dashboard))
+            .route("/admin/session", any(admin_session_route))
+            .route("/admin/login", any(admin_login_route))
+            .route("/admin/logout", any(admin_logout_route))
+            .route("/admin/api-keys", any(admin_api_keys_route))
+            .route("/admin/api-keys/quotas", any(admin_api_key_quotas_route))
+            .route("/admin/api-keys/create", any(admin_api_keys_create_route))
+            .route("/admin/api-keys/access", any(admin_api_keys_access_route))
+            .route("/admin/api-keys/revoke", any(admin_api_keys_revoke_route))
+            .route(
+                "/admin/model-name-overrides",
+                any(admin_model_name_overrides_route),
+            )
+            .route(
+                "/admin/claude/reset-credit-automation",
+                any(admin_claude_reset_credit_automation_route),
+            )
+            .route(
+                "/admin/codex/reset-credit-automation",
+                any(admin_codex_reset_credit_automation_route),
+            )
+            .route(
+                "/admin/codex/reset-credit-readiness",
+                axum::routing::get(admin_codex_reset_credit_readiness_route),
+            )
+            .route(
+                "/admin/codex/reset-credit-review",
+                axum::routing::post(admin_codex_reset_credit_review_route),
+            )
+            .route("/admin/account-routing", any(admin_account_routing_route))
+            .route(
+                "/admin/account-labels",
+                axum::routing::get(admin_account_labels_get).post(admin_account_labels_post),
+            )
+            .route(
+                "/admin/account-routing/priority",
+                any(admin_account_routing_priority_route),
+            )
+            .route("/admin/test-api", any(admin_test_api_route))
+            .route("/dashboard.json", any(dashboard_json))
+            .route("/dashboard/snapshot.json", any(dashboard_snapshot_route))
+            .route("/quota.json", any(quota_json_route))
+            .route("/models/refresh", any(model_catalog_refresh_route))
+            .route(
+                "/codex/rate-limit-reset-credit/consume",
+                post(codex_rate_limit_reset_consume_route),
+            )
+            .route(
+                "/claude/rate-limit-reset-credit/consume",
+                post(claude_rate_limit_reset_consume_route),
+            )
+            .route("/credentials/delete", any(delete_credential_route))
+            .route("/credentials/toggle", any(toggle_credential_route))
+            .route("/login/codex/start", any(login_start_route))
+            .route("/login/codex/submit", any(login_submit_route))
+            .route("/agw/accounts.json", any(agw_accounts_route))
+            .route("/agw/quota.json", any(agw_quota_json_route))
+            .route("/login/antigravity/start", any(agw_login_start_route))
+            .route("/login/antigravity/submit", any(agw_login_submit_route))
+            .route("/gemini/accounts.json", any(gemini_accounts_route))
+            .route("/gemini/quota.json", any(gemini_quota_json_route))
+            .route("/minimax/quota.json", any(minimax_quota_json_route))
+            .route("/deepseek/quota.json", any(deepseek_quota_json_route))
+            .route("/login/gemini/start", any(gemini_login_start_route))
+            .route("/login/gemini/submit", any(gemini_login_submit_route))
+            .route("/qwen/accounts.json", any(qwen_accounts_route))
+            .route("/qwen/quota.json", any(qwen_quota_json_route))
+            .route("/login/qwen/start", any(qwen_login_start_route))
+            .route("/login/qwen/submit", any(qwen_login_submit_route))
+            .route("/login/qwen/status", any(qwen_login_status_route))
+            .route("/login/:provider/callback", any(oauth_login_callback_route))
+            .route("/deepseek/accounts.json", any(deepseek_accounts_route))
+            .route("/login/deepseek/start", any(deepseek_login_start_route))
+            .route("/grok/accounts.json", any(grok_accounts_route))
+            .route("/grok/quota.json", any(grok_quota_route))
+            .route("/login/grok/start", any(grok_login_start_route))
+            .route("/login/grok/submit", any(grok_login_submit_route))
+            .route("/login/grok/status", any(grok_login_status_route))
+            .route("/minimax/accounts.json", any(minimax_accounts_route))
+            .route("/login/minimax/start", any(minimax_login_start_route))
+            .route("/copilot/accounts.json", any(copilot_accounts_route))
+            .route("/copilot/quota.json", any(copilot_quota_json_route))
+            .route("/login/copilot/start", any(copilot_login_start_route))
+            .route("/login/copilot/submit", any(copilot_login_submit_route))
+            .route("/claude/accounts.json", any(claude_accounts_route))
+            .route("/claude/quota.json", any(claude_quota_json_route))
+            .route("/login/claude/start", any(claude_login_start_route))
+            .route("/login/claude/submit", any(claude_login_submit_route))
+            .route("/glm/accounts.json", any(glm_accounts_route))
+            .route(
+                "/compatible/accounts.json",
+                any(target::compatible::admin::accounts),
+            )
+            .route(
+                "/compatible/save",
+                axum::routing::post(target::compatible::admin::save),
+            )
+            .route(
+                "/login/compatible/start",
+                axum::routing::post(target::compatible::admin::save),
+            )
+            .route(
+                "/compatible/discover",
+                axum::routing::post(target::compatible::admin::discover),
+            )
+            .route(
+                "/compatible/quota.json",
+                any(target::compatible::quota::route),
+            )
+            .route(
+                "/compatible/qwen/connect",
+                axum::routing::post(target::compatible::cloud_auth::start),
+            )
+            .route(
+                "/compatible/qwen/status",
+                axum::routing::post(target::compatible::cloud_auth::status),
+            )
+            .route(
+                "/compatible/qwen/disconnect",
+                axum::routing::post(target::compatible::cloud_auth::disconnect),
+            )
+            .route(
+                "/compatible/qwen/cancel",
+                axum::routing::post(target::compatible::cloud_auth::cancel),
+            )
+            .route("/glm/quota.json", any(glm_quota_json_route))
+            .route("/login/glm/start", any(glm_login_start_route))
+            .route("/custom-models.json", any(custom_models_json_route))
+            .route("/custom-models/save", any(custom_models_save_route))
+            .route("/custom-models/delete", any(custom_models_delete_route))
+            .route("/notifications/settings", any(notification_settings_route))
+            .route("/notifications/test", any(notification_test_route))
+            .route("/usage/summary.json", any(usage_summary_route))
+            .route("/usage/mobile.json", any(mobile_usage_route))
+            .route(
+                "/usage/filter-summary.json",
+                any(usage_filter_summary_route),
+            )
+            .route("/usage/history.json", any(usage_history_route))
+            .route(
+                "/usage/user-prompts.json",
+                axum::routing::get(user_prompt_history_route),
+            )
+            .route("/usage/context-history.json", any(context_history_route))
+            .route(
+                "/usage/context-filter-options.json",
+                any(context_filter_options_route),
+            )
+            .route("/temp-files/:name", any(temp_file_route))
+            .route("/docs", any(source::openapi::swagger_ui_redirect))
+            .route("/docs/", any(source::openapi::swagger_ui_root))
+            .route("/docs/*rest", any(source::openapi::swagger_ui_asset))
+            .route("/api-docs/openapi.json", any(source::openapi::openapi_json)),
+    )
+    .with_state(state.clone())
+    .layer(request_body_limit_layer(&state.cfg))
+    .layer(tower::limit::ConcurrencyLimitLayer::new(
+        state.cfg.max_concurrent_requests,
+    ));
 
     let quota_refresh = tokio::spawn(background_quota_refresh(state.clone()));
     let maintenance = tokio::spawn(background_maintenance(state.clone()));
@@ -18829,6 +18933,2454 @@ async fn read_sse_prelude(
     }
 }
 
+async fn realtime_proxy(
+    State(state): State<AppState>,
+    method: Method,
+    headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
+    ws: axum::extract::ws::WebSocketUpgrade,
+) -> Response {
+    target::compatible::audio::realtime(state, method, headers, uri, ws).await
+}
+
+fn register_public_proxy_routes(router: Router<AppState>) -> Router<AppState> {
+    router
+        .route("/v1/realtime", axum::routing::get(realtime_proxy))
+        .route("/*path", any(proxy))
+}
+
+#[cfg(test)]
+mod media_route_tests {
+    use super::*;
+    use axum::{
+        body::to_bytes,
+        extract::{
+            ws::{CloseFrame as AxumCloseFrame, Message as AxumMessage},
+            OriginalUri, State, WebSocketUpgrade,
+        },
+        http::{header, HeaderValue, Request},
+        response::Response,
+        routing::{get, post},
+    };
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::{json, Value};
+    use tokio::{net::TcpListener, task::JoinHandle};
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+    use tower::ServiceExt;
+
+    #[derive(Clone, Debug)]
+    struct CapturedHttpRequest {
+        method: Method,
+        path: String,
+        query: Option<String>,
+        authorization: Option<String>,
+        dashscope_sse: Option<String>,
+        body: Bytes,
+    }
+
+    #[derive(Clone, Default)]
+    struct HttpCapture {
+        requests: Arc<Mutex<Vec<CapturedHttpRequest>>>,
+        reply: Arc<Mutex<Option<HttpMockReply>>>,
+    }
+
+    #[derive(Clone)]
+    struct HttpMockReply {
+        status: StatusCode,
+        content_type: String,
+        body: Bytes,
+    }
+
+    async fn capture_http(
+        State(capture): State<HttpCapture>,
+        OriginalUri(uri): OriginalUri,
+        method: Method,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> Response {
+        capture.requests.lock().unwrap().push(CapturedHttpRequest {
+            method,
+            path: uri.path().to_string(),
+            query: uri.query().map(str::to_string),
+            authorization: headers
+                .get(header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string),
+            dashscope_sse: headers
+                .get("X-DashScope-SSE")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string),
+            body,
+        });
+        let output = if uri.path().ends_with("SpeechSynthesizer") {
+            json!({
+                "output":{"audio":{"data":"AQID"}},
+                "usage":{"input_tokens":2,"output_tokens":3,"total_tokens":5}
+            })
+        } else if uri.path().ends_with("multimodal-generation/generation") {
+            json!({
+                "output":{
+                    "text":"Hello.",
+                    "language":"en",
+                    "sentences":[{"begin_time":0,"end_time":900,"text":"Hello","punctuation":"."}]
+                },
+                "usage":{"input_tokens":7,"output_tokens":2,"total_tokens":9,"duration":0.9}
+            })
+        } else if uri.path() == "/v1/video_generation" {
+            json!({"task_id":"legacy_task_123"})
+        } else if uri.path() == "/v1/query/video_generation" {
+            json!({
+                "task_id":"legacy_task_123",
+                "status":"Success",
+                "file_id":"legacy_file_456",
+                "video_width":1920,
+                "video_height":1080
+            })
+        } else if uri.path() == "/v1/files/retrieve" {
+            json!({"file":{"file_id":"legacy_file_456","download_url":"https://download.example.test/legacy.mp4"}})
+        } else {
+            json!({"task":{"id":"task_123","model":"MiniMax-H3","status":"succeeded","content":{"url":"https://video.example.test/result.mp4"}}})
+        };
+        let reply = capture
+            .reply
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| HttpMockReply {
+                status: StatusCode::OK,
+                content_type: "application/json".into(),
+                body: Bytes::from(serde_json::to_vec(&output).unwrap()),
+            });
+        (
+            reply.status,
+            [(header::CONTENT_TYPE, reply.content_type)],
+            reply.body,
+        )
+            .into_response()
+    }
+
+    async fn capture_unmatched_http(
+        State(capture): State<HttpCapture>,
+        OriginalUri(uri): OriginalUri,
+        method: Method,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> Response {
+        capture.requests.lock().unwrap().push(CapturedHttpRequest {
+            method,
+            path: uri.path().to_string(),
+            query: uri.query().map(str::to_string),
+            authorization: headers
+                .get(header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string),
+            dashscope_sse: headers
+                .get("X-DashScope-SSE")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string),
+            body,
+        });
+        StatusCode::NOT_FOUND.into_response()
+    }
+
+    async fn spawn_http_mock() -> (String, HttpCapture, JoinHandle<()>) {
+        let capture = HttpCapture::default();
+        let app = Router::new()
+            .route(
+                "/api/v1/services/audio/tts/SpeechSynthesizer",
+                post(capture_http),
+            )
+            .route(
+                "/api/v1/services/aigc/multimodal-generation/generation",
+                post(capture_http),
+            )
+            .route("/v1/image_generation", post(capture_http))
+            .route("/v1/images/generations", post(capture_http))
+            .route("/v1/videos/generations", post(capture_http))
+            .route("/v1/videos/:task_id", get(capture_http))
+            .route("/v1/video_generation", post(capture_http))
+            .route("/v1/query/video_generation", get(capture_http))
+            .route("/v1/files/retrieve", get(capture_http))
+            .route("/v2/video_generation", post(capture_http))
+            .route("/v2/query/video_generation/task_123", get(capture_http))
+            .fallback(axum::routing::any(capture_unmatched_http))
+            .with_state(capture.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{address}"), capture, handle)
+    }
+
+    #[derive(Clone, Default)]
+    struct SlowAudioCapture {
+        requests: Arc<Mutex<usize>>,
+    }
+
+    async fn delayed_tts_response(
+        State(capture): State<SlowAudioCapture>,
+        _headers: HeaderMap,
+        _body: Bytes,
+    ) -> Response {
+        *capture.requests.lock().unwrap() += 1;
+        let body = async_stream::stream! {
+            yield Ok::<Bytes, std::io::Error>(Bytes::from_static(b"audio-start"));
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            yield Ok::<Bytes, std::io::Error>(Bytes::from_static(b"audio-end"));
+        };
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "audio/mpeg")
+            .body(Body::from_stream(body))
+            .unwrap()
+    }
+
+    async fn spawn_slow_tts_mock() -> (String, SlowAudioCapture, JoinHandle<()>) {
+        let capture = SlowAudioCapture::default();
+        let app = Router::new()
+            .route(
+                "/api/v1/services/audio/tts/SpeechSynthesizer",
+                post(delayed_tts_response),
+            )
+            .with_state(capture.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{address}"), capture, handle)
+    }
+
+    fn configure_qwen_account(state: &AppState, base_url: &str) {
+        *state.compatible_accounts.lock().unwrap() =
+            vec![target::compatible::accounts::CompatibleAccount {
+                service: target::compatible::accounts::Service::QwenModelStudio,
+                account_id: "mock-qwen-account".into(),
+                label: "local Qwen mock".into(),
+                api_key: "mock-qwen-secret".into(),
+                base_url: Some(base_url.into()),
+                models: vec![
+                    "qwen-audio-3.0-tts-plus".into(),
+                    "qwen-audio-3.0-asr-flash".into(),
+                    "qwen-audio-3.0-realtime-plus".into(),
+                ],
+                enabled: true,
+                ..Default::default()
+            }];
+    }
+
+    fn proxy_router(state: AppState) -> Router {
+        register_public_proxy_routes(Router::new()).with_state(state)
+    }
+
+    fn authorized_request(method: Method, uri: &str, body: Body) -> Request<Body> {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .body(body)
+            .unwrap();
+        request.headers_mut().insert(
+            "x-internal-proxy-key",
+            HeaderValue::from_static("test-internal-proxy-secret"),
+        );
+        request
+    }
+
+    fn managed_key_state(access: api_keys::ApiKeyAccess) -> (AppState, String, PathBuf) {
+        let directory = std::env::temp_dir().join(format!(
+            "io-gateway-audio-key-test-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let mut state =
+            test_app_state_with_auth_dir(Some(directory.to_string_lossy().into_owned()));
+
+        let mut store = api_keys::ApiKeyStore::default();
+        let created = api_keys::create_key(
+            &mut store,
+            "audio route integration test",
+            &access,
+            "2026-12-12T00:00:00Z",
+        )
+        .unwrap();
+        api_keys::save(state.cfg.as_ref(), &store).unwrap();
+        state.api_key_registry = ApiKeyRegistry::new(store);
+        (state, created.plain_text_key, directory)
+    }
+
+    fn managed_authorized_request(
+        method: Method,
+        uri: &str,
+        body: Body,
+        api_key: &str,
+    ) -> Request<Body> {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {api_key}"))
+            .body(body)
+            .unwrap();
+        request.headers_mut().remove("x-internal-proxy-key");
+        request
+    }
+
+    #[tokio::test]
+    async fn ac_012_v1_proxy_tts_converts_local_qwen_audio_bytes() {
+        let (base_url, capture, mock_handle) = spawn_http_mock().await;
+        let state = test_app_state();
+        configure_qwen_account(&state, &base_url);
+        let app = proxy_router(state.clone());
+        let request = authorized_request(
+            Method::POST,
+            "/v1/audio/speech",
+            Body::from(
+                r#"{"model":"cmp:qwen-audio-3.0-tts-plus","input":"Hello","voice":"longan","response_format":"wav","stream":true}"#,
+            ),
+        );
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "audio/wav");
+        assert_eq!(
+            to_bytes(response.into_body(), usize::MAX).await.unwrap(),
+            &[1, 2, 3][..]
+        );
+
+        let requests = capture.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].path,
+            "/api/v1/services/audio/tts/SpeechSynthesizer"
+        );
+        assert_eq!(
+            requests[0].authorization.as_deref(),
+            Some("Bearer mock-qwen-secret")
+        );
+        assert_eq!(requests[0].dashscope_sse.as_deref(), Some("enable"));
+        let payload: Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(payload["model"], "qwen-audio-3.0-tts-plus");
+        assert_eq!(payload["input"]["text"], "Hello");
+        drop(requests);
+        mock_handle.abort();
+        state.compatible_accounts.lock().unwrap().clear();
+    }
+
+    #[tokio::test]
+    async fn ac_005_qwen_tts_download_url_returns_audio_without_forwarding_credentials() {
+        let (base_url, capture, mock_handle) = spawn_http_mock().await;
+        *capture.reply.lock().unwrap() = Some(HttpMockReply {
+            status: StatusCode::OK,
+            content_type: "application/json".into(),
+            body: Bytes::from_static(
+                br#"{"output":{"audio":{"url":"https://audio.example.test/result.wav?signature=temporary"}},"usage":{"input_tokens":2,"output_tokens":3,"total_tokens":5}}"#,
+            ),
+        });
+        let state = test_app_state();
+        configure_qwen_account(&state, &base_url);
+
+        let download_received_authorization = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let download_app = Router::new().route(
+            "/result.wav",
+            get({
+                let download_received_authorization = download_received_authorization.clone();
+                move |headers: HeaderMap| {
+                    let download_received_authorization = download_received_authorization.clone();
+                    async move {
+                        download_received_authorization.store(
+                            headers.contains_key(header::AUTHORIZATION),
+                            std::sync::atomic::Ordering::SeqCst,
+                        );
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "audio/wav")
+                            .body(Body::from(Bytes::from_static(b"mock-wav-audio")))
+                            .unwrap()
+                    }
+                }
+            }),
+        );
+        let download_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let download_address = download_listener.local_addr().unwrap();
+        let download_handle = tokio::spawn(async move {
+            axum::serve(download_listener, download_app).await.unwrap();
+        });
+        let local_download_url = format!("http://{download_address}/result.wav");
+        let download_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let downloader = {
+            let download_calls = download_calls.clone();
+            move |provider_url: reqwest::Url| {
+                assert_eq!(provider_url.host_str(), Some("audio.example.test"));
+                let local_download_url = local_download_url.clone();
+                let download_calls = download_calls.clone();
+                async move {
+                    download_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    reqwest::get(local_download_url)
+                        .await
+                        .map_err(|_| "mock audio download failed")
+                }
+            }
+        };
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer integration-test-key"),
+        );
+        headers.insert(
+            "x-internal-proxy-key",
+            HeaderValue::from_static("test-internal-proxy-secret"),
+        );
+        let response = target::compatible::audio::dispatch_with_audio_url_downloader(
+            state.clone(),
+            headers,
+            "audio/speech",
+            Bytes::from_static(
+                br#"{"model":"cmp:qwen-audio-3.0-tts-plus","input":"Hello","voice":"longan","response_format":"wav"}"#,
+            ),
+            downloader,
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "audio/wav");
+        assert_eq!(
+            to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .as_ref(),
+            b"mock-wav-audio"
+        );
+        assert_eq!(download_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!download_received_authorization.load(std::sync::atomic::Ordering::SeqCst));
+        let requests = capture.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].authorization.as_deref(),
+            Some("Bearer mock-qwen-secret")
+        );
+
+        download_handle.abort();
+        mock_handle.abort();
+        state.compatible_accounts.lock().unwrap().clear();
+    }
+
+    #[tokio::test]
+    async fn ac_005_v1_proxy_nonstream_tts_omits_dashscope_sse_header() {
+        let (base_url, capture, mock_handle) = spawn_http_mock().await;
+        let state = test_app_state();
+        configure_qwen_account(&state, &base_url);
+        let app = proxy_router(state.clone());
+        let response = app
+            .oneshot(authorized_request(
+                Method::POST,
+                "/v1/audio/speech",
+                Body::from(
+                    r#"{"model":"cmp:qwen-audio-3.0-tts-plus","input":"Hello","voice":"longan"}"#,
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            to_bytes(response.into_body(), usize::MAX).await.unwrap(),
+            &[1, 2, 3][..]
+        );
+        let requests = capture.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].dashscope_sse, None);
+
+        mock_handle.abort();
+        state.compatible_accounts.lock().unwrap().clear();
+    }
+
+    #[tokio::test]
+    async fn ac_005_v1_proxy_rejects_wrong_tts_field_types_before_upstream_dispatch() {
+        let (base_url, capture, mock_handle) = spawn_http_mock().await;
+        let state = test_app_state();
+        configure_qwen_account(&state, &base_url);
+        let app = proxy_router(state.clone());
+
+        for (field, invalid_value) in [
+            ("response_format", json!(7)),
+            ("speed", json!("1.0")),
+            ("stream", json!("true")),
+            ("stream_format", json!(7)),
+            ("instructions", json!(7)),
+            ("language", json!(7)),
+        ] {
+            let mut request_body = json!({
+                "model":"cmp:qwen-audio-3.0-tts-plus",
+                "input":"Hello",
+                "voice":"longan"
+            });
+            request_body[field] = invalid_value;
+            let response = app
+                .clone()
+                .oneshot(authorized_request(
+                    Method::POST,
+                    "/v1/audio/speech",
+                    Body::from(serde_json::to_vec(&request_body).unwrap()),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "field {field}");
+        }
+
+        assert!(capture.requests.lock().unwrap().is_empty());
+        mock_handle.abort();
+        state.compatible_accounts.lock().unwrap().clear();
+    }
+
+    #[tokio::test]
+    async fn ac_005_v1_proxy_converts_local_qwen_tts_sse_and_binary_streams() {
+        let (base_url, capture, mock_handle) = spawn_http_mock().await;
+        *capture.reply.lock().unwrap() = Some(HttpMockReply {
+            status: StatusCode::OK,
+            content_type: "text/event-stream".into(),
+            body: Bytes::from_static(
+                b"event: result\ndata: {\"output\":{\"audio\":{\"data\":\"AQID\"}},\"usage\":{\"input_tokens\":2,\"output_tokens\":3,\"total_tokens\":5}}\n\n",
+            ),
+        });
+        let state = test_app_state();
+        configure_qwen_account(&state, &base_url);
+        let app = proxy_router(state.clone());
+
+        let sse = app
+            .clone()
+            .oneshot(authorized_request(
+                Method::POST,
+                "/v1/audio/speech",
+                Body::from(
+                    r#"{"model":"cmp:qwen-audio-3.0-tts-plus","input":"Hello","voice":"longan","stream_format":"sse"}"#,
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(sse.status(), StatusCode::OK);
+        assert_eq!(
+            sse.headers()[header::CONTENT_TYPE],
+            "text/event-stream; charset=utf-8"
+        );
+        let sse_body = to_bytes(sse.into_body(), usize::MAX).await.unwrap();
+        let sse_body = std::str::from_utf8(&sse_body).unwrap();
+        assert!(sse_body.contains("event: audio.speech.started"));
+        assert!(sse_body.contains("\"delta\":\"AQID\""));
+        assert!(sse_body.contains("event: audio.speech.done"));
+
+        *capture.reply.lock().unwrap() = Some(HttpMockReply {
+            status: StatusCode::OK,
+            content_type: "audio/mpeg".into(),
+            body: Bytes::from_static(&[9, 8, 7]),
+        });
+        let binary = app
+            .clone()
+            .oneshot(authorized_request(
+                Method::POST,
+                "/v1/audio/speech",
+                Body::from(
+                    r#"{"model":"cmp:qwen-audio-3.0-tts-plus","input":"Hello","voice":"longan","response_format":"mp3","stream":true}"#,
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(binary.status(), StatusCode::OK);
+        assert_eq!(binary.headers()[header::CONTENT_TYPE], "audio/mpeg");
+        assert_eq!(
+            to_bytes(binary.into_body(), usize::MAX).await.unwrap(),
+            &[9, 8, 7][..]
+        );
+
+        *capture.reply.lock().unwrap() = Some(HttpMockReply {
+            status: StatusCode::OK,
+            content_type: "text/event-stream".into(),
+            body: Bytes::from_static(b"data: {not-json}\n\n"),
+        });
+        let malformed = app
+            .oneshot(authorized_request(
+                Method::POST,
+                "/v1/audio/speech",
+                Body::from(
+                    r#"{"model":"cmp:qwen-audio-3.0-tts-plus","input":"Hello","voice":"longan","stream_format":"sse"}"#,
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(malformed.status(), StatusCode::OK);
+        let malformed_body = to_bytes(malformed.into_body(), usize::MAX).await.unwrap();
+        let malformed_body = std::str::from_utf8(&malformed_body).unwrap();
+        assert!(malformed_body.contains("Qwen Model Studio speech generation failed"));
+        assert!(!malformed_body.contains("audio.speech.done"));
+        assert_eq!(capture.requests.lock().unwrap().len(), 3);
+
+        mock_handle.abort();
+        state.compatible_accounts.lock().unwrap().clear();
+    }
+
+    #[tokio::test]
+    async fn ac_005_v1_proxy_rejects_empty_qwen_tts_sse_results() {
+        let (base_url, capture, mock_handle) = spawn_http_mock().await;
+        *capture.reply.lock().unwrap() = Some(HttpMockReply {
+            status: StatusCode::OK,
+            content_type: "text/event-stream".into(),
+            body: Bytes::from_static(b"data: {\"output\":{\"audio\":{}}}\n\n"),
+        });
+        let state = test_app_state();
+        configure_qwen_account(&state, &base_url);
+        let app = proxy_router(state.clone());
+        let response = app
+            .oneshot(authorized_request(
+                Method::POST,
+                "/v1/audio/speech",
+                Body::from(
+                    r#"{"model":"cmp:qwen-audio-3.0-tts-plus","input":"Hello","voice":"longan","stream_format":"sse"}"#,
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = std::str::from_utf8(&body).unwrap();
+        assert!(body.contains("Qwen Model Studio speech generation failed"));
+        assert!(!body.contains("audio.speech.done"));
+        mock_handle.abort();
+        state.compatible_accounts.lock().unwrap().clear();
+    }
+
+    #[tokio::test]
+    async fn ac_011_v1_proxy_sanitizes_local_qwen_tts_provider_errors() {
+        let (base_url, capture, mock_handle) = spawn_http_mock().await;
+        *capture.reply.lock().unwrap() = Some(HttpMockReply {
+            status: StatusCode::BAD_REQUEST,
+            content_type: "application/json".into(),
+            body: Bytes::from_static(
+                br#"{"message":"mock-qwen-secret https://private.example/audio?sig=private audio payload"}"#,
+            ),
+        });
+        let state = test_app_state();
+        configure_qwen_account(&state, &base_url);
+        let app = proxy_router(state.clone());
+        let response = app
+            .oneshot(authorized_request(
+                Method::POST,
+                "/v1/audio/speech",
+                Body::from(
+                    r#"{"model":"cmp:qwen-audio-3.0-tts-plus","input":"Hello","voice":"longan"}"#,
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = std::str::from_utf8(&body).unwrap();
+        assert!(body.contains("HTTP 400"));
+        for secret in [
+            "mock-qwen-secret",
+            "private.example",
+            "sig=private",
+            "audio payload",
+        ] {
+            assert!(!body.contains(secret), "leaked {secret}");
+        }
+        mock_handle.abort();
+        state.compatible_accounts.lock().unwrap().clear();
+    }
+
+    #[tokio::test]
+    async fn ac_011_v1_proxy_does_not_buffer_untrusted_provider_error_bodies() {
+        async fn pending_error_body() -> Response {
+            let body =
+                Body::from_stream(futures_util::stream::pending::<Result<Bytes, std::io::Error>>());
+            Response::builder()
+                .status(StatusCode::BAD_REQUEST)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(body)
+                .unwrap()
+        }
+
+        let upstream = Router::new().route(
+            "/api/v1/services/audio/tts/SpeechSynthesizer",
+            post(pending_error_body),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let upstream_handle = tokio::spawn(async move {
+            axum::serve(listener, upstream).await.unwrap();
+        });
+        let state = test_app_state();
+        configure_qwen_account(&state, &format!("http://{address}"));
+        let app = proxy_router(state.clone());
+        let response = tokio::time::timeout(
+            Duration::from_secs(2),
+            app.oneshot(authorized_request(
+                Method::POST,
+                "/v1/audio/speech",
+                Body::from(
+                    r#"{"model":"cmp:qwen-audio-3.0-tts-plus","input":"Hello","voice":"longan"}"#,
+                ),
+            )),
+        )
+        .await
+        .expect("an error response must not wait for the provider body")
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = std::str::from_utf8(&body).unwrap();
+        assert!(body.contains("HTTP 400"));
+        assert!(!body.contains("application/json"));
+
+        upstream_handle.abort();
+        state.compatible_accounts.lock().unwrap().clear();
+    }
+
+    #[tokio::test]
+    async fn ac_011_v1_proxy_rejects_private_qwen_tts_urls_before_download() {
+        let (base_url, capture, mock_handle) = spawn_http_mock().await;
+        *capture.reply.lock().unwrap() = Some(HttpMockReply {
+            status: StatusCode::OK,
+            content_type: "application/json".into(),
+            body: Bytes::from_static(
+                br#"{"output":{"audio":{"url":"https://127.0.0.1/private.wav?sig=provider-secret"}}}"#,
+            ),
+        });
+        let state = test_app_state();
+        configure_qwen_account(&state, &base_url);
+        let response = proxy_router(state.clone())
+            .oneshot(authorized_request(
+                Method::POST,
+                "/v1/audio/speech",
+                Body::from(
+                    r#"{"model":"cmp:qwen-audio-3.0-tts-plus","input":"Hello","voice":"longan"}"#,
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = std::str::from_utf8(&body).unwrap();
+        assert!(body.contains("unsafe audio URL"));
+        assert!(!body.contains("127.0.0.1"));
+        assert!(!body.contains("provider-secret"));
+        assert_eq!(capture.requests.lock().unwrap().len(), 1);
+
+        mock_handle.abort();
+        state.compatible_accounts.lock().unwrap().clear();
+    }
+
+    #[tokio::test]
+    async fn ac_012_v1_proxy_asr_translates_multipart_and_json_stream_fallback() {
+        let (base_url, capture, mock_handle) = spawn_http_mock().await;
+        let state = test_app_state();
+        configure_qwen_account(&state, &base_url);
+        let app = proxy_router(state.clone());
+        let boundary = "local-asr-boundary";
+        let body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ncmp:qwen-audio-3.0-asr-flash\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\nen\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nproduct names\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"stream\"\r\n\r\ntrue\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"hello.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFF\u{0}WAVE\u{0}audio\r\n--{boundary}--\r\n"
+        );
+        let mut request =
+            authorized_request(Method::POST, "/v1/audio/transcriptions", Body::from(body));
+        request.headers_mut().insert(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}")
+                .parse()
+                .unwrap(),
+        );
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/event-stream; charset=utf-8"
+        );
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let events = std::str::from_utf8(&body).unwrap();
+        assert!(events.contains("transcript.text.delta"));
+        assert!(events.contains("Hello."));
+        assert!(events.contains("transcript.text.done"));
+
+        let requests = capture.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].path,
+            "/api/v1/services/aigc/multimodal-generation/generation"
+        );
+        assert_eq!(
+            requests[0].authorization.as_deref(),
+            Some("Bearer mock-qwen-secret")
+        );
+        assert_eq!(requests[0].dashscope_sse.as_deref(), Some("enable"));
+        let payload: Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(payload["model"], "qwen-audio-3.0-asr-flash");
+        assert_eq!(payload["parameters"]["language_hints"][0], "en");
+        assert_eq!(
+            payload["input"]["messages"][0]["content"][1]["type"],
+            "input_audio"
+        );
+        drop(requests);
+        mock_handle.abort();
+        state.compatible_accounts.lock().unwrap().clear();
+    }
+
+    #[tokio::test]
+    async fn ac_013_v1_proxy_transcription_timestamp_granularities_return_requested_words_and_segments(
+    ) {
+        let (base_url, capture, mock_handle) = spawn_http_mock().await;
+        *capture.reply.lock().unwrap() = Some(HttpMockReply {
+            status: StatusCode::OK,
+            content_type: "application/json".into(),
+            body: Bytes::from(
+                serde_json::to_vec(&json!({
+                    "output": {
+                        "text": "Hello there.",
+                        "sentences": [{
+                            "sentence_id": 4,
+                            "begin_time": 0,
+                            "end_time": 700,
+                            "text": "Hello there",
+                            "words": [{
+                                "begin_time": 0,
+                                "end_time": 300,
+                                "text": "Hello",
+                                "punctuation": ""
+                            }, {
+                                "begin_time": 300,
+                                "end_time": 650,
+                                "text": " there",
+                                "punctuation": "."
+                            }]
+                        }]
+                    },
+                    "usage": {"duration": 0.7}
+                }))
+                .unwrap(),
+            ),
+        });
+        let state = test_app_state();
+        configure_qwen_account(&state, &base_url);
+        let app = proxy_router(state.clone());
+        let boundary = "asr-timestamp-boundary";
+        let make_request = |granularities: &[&str], field_name: &str| {
+            let mut fields = format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ncmp:qwen-audio-3.0-asr-flash\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\nverbose_json\r\n"
+            );
+            for granularity in granularities {
+                fields.push_str(&format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"{field_name}\"\r\n\r\n{granularity}\r\n"
+                ));
+            }
+            fields.push_str(&format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFFmock-audio\r\n--{boundary}--\r\n"
+            ));
+            let mut request =
+                authorized_request(Method::POST, "/v1/audio/transcriptions", Body::from(fields));
+            request.headers_mut().insert(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}")
+                    .parse()
+                    .unwrap(),
+            );
+            request
+        };
+
+        let response = app
+            .clone()
+            .oneshot(make_request(
+                &["word", "segment"],
+                "timestamp_granularities[]",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["segments"][0]["id"], 4);
+        assert_eq!(body["segments"][0]["text"], "Hello there.");
+        assert_eq!(body["words"][0]["word"], "Hello");
+        assert_eq!(body["words"][0]["start"], 0.0);
+        assert_eq!(body["words"][0]["end"], 0.3);
+        assert_eq!(body["words"][1]["word"], " there.");
+        assert_eq!(body["words"][1]["start"], 0.3);
+        assert_eq!(body["words"][1]["end"], 0.65);
+        assert_eq!(body["usage"]["type"], "duration");
+        assert_eq!(body["usage"]["seconds"], 0.7);
+        assert_eq!(body["duration"], 0.7);
+
+        let response = app
+            .clone()
+            .oneshot(make_request(&[], "timestamp_granularities[]"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert!(body.get("segments").is_some());
+        assert!(body.get("words").is_none());
+
+        let response = app
+            .oneshot(make_request(&["word"], "timestamp_granularities"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert!(body.get("segments").is_none());
+        assert_eq!(body["words"][1]["word"], " there.");
+        assert_eq!(capture.requests.lock().unwrap().len(), 3);
+
+        mock_handle.abort();
+        state.compatible_accounts.lock().unwrap().clear();
+    }
+
+    #[tokio::test]
+    async fn ac_013_v1_proxy_rejects_invalid_transcription_timestamp_granularities() {
+        let (base_url, capture, mock_handle) = spawn_http_mock().await;
+        let state = test_app_state();
+        configure_qwen_account(&state, &base_url);
+        let app = proxy_router(state.clone());
+        let boundary = "asr-invalid-timestamp-boundary";
+        let make_request = |response_format: &str, granularity: &str| {
+            let body = format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ncmp:qwen-audio-3.0-asr-flash\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\n{response_format}\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"timestamp_granularities[]\"\r\n\r\n{granularity}\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFFmock-audio\r\n--{boundary}--\r\n"
+            );
+            let mut request =
+                authorized_request(Method::POST, "/v1/audio/transcriptions", Body::from(body));
+            request.headers_mut().insert(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}")
+                    .parse()
+                    .unwrap(),
+            );
+            request
+        };
+
+        for request in [
+            make_request("verbose_json", "token"),
+            make_request("json", "word"),
+        ] {
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+        assert!(capture.requests.lock().unwrap().is_empty());
+
+        mock_handle.abort();
+        state.compatible_accounts.lock().unwrap().clear();
+    }
+
+    #[tokio::test]
+    async fn ac_004_v1_proxy_translates_sse_error_without_exposing_provider_text() {
+        let (base_url, capture, mock_handle) = spawn_http_mock().await;
+        *capture.reply.lock().unwrap() = Some(HttpMockReply {
+            status: StatusCode::OK,
+            content_type: "text/event-stream".into(),
+            body: Bytes::from_static(
+                b"event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"provider-secret-detail\"}}\n\n",
+            ),
+        });
+        let state = test_app_state();
+        configure_qwen_account(&state, &base_url);
+        let app = proxy_router(state.clone());
+        let boundary = "local-asr-error-boundary";
+        let body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ncmp:qwen-audio-3.0-asr-flash\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"stream\"\r\n\r\ntrue\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFFmock-audio\r\n--{boundary}--\r\n"
+        );
+        let mut request =
+            authorized_request(Method::POST, "/v1/audio/transcriptions", Body::from(body));
+        request.headers_mut().insert(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}")
+                .parse()
+                .unwrap(),
+        );
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = std::str::from_utf8(&body).unwrap();
+        assert!(body.contains("event: error"));
+        assert!(body.contains("Qwen Model Studio transcription failed"));
+        assert!(!body.contains("provider-secret-detail"));
+        mock_handle.abort();
+        state.compatible_accounts.lock().unwrap().clear();
+    }
+
+    #[tokio::test]
+    async fn ac_004_v1_proxy_converts_local_qwen_asr_sse_response() {
+        let (base_url, capture, mock_handle) = spawn_http_mock().await;
+        *capture.reply.lock().unwrap() = Some(HttpMockReply {
+            status: StatusCode::OK,
+            content_type: "text/event-stream".into(),
+            body: Bytes::from_static(
+                b"event: result\ndata: {\"output\":{\"text\":\"Hello.\",\"language\":\"en\",\"sentences\":[{\"begin_time\":0,\"end_time\":900,\"text\":\"Hello\",\"punctuation\":\".\"}]},\"usage\":{\"input_tokens\":7,\"output_tokens\":2,\"total_tokens\":9}}\n\n",
+            ),
+        });
+        let state = test_app_state();
+        configure_qwen_account(&state, &base_url);
+        let app = proxy_router(state.clone());
+        let boundary = "local-asr-sse-boundary";
+        let make_request = |stream: bool| {
+            let stream_field = if stream {
+                format!("--{boundary}\r\nContent-Disposition: form-data; name=\"stream\"\r\n\r\ntrue\r\n")
+            } else {
+                String::new()
+            };
+            let body = format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ncmp:qwen-audio-3.0-asr-flash\r\n{stream_field}--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFFmock-audio\r\n--{boundary}--\r\n"
+            );
+            let mut request =
+                authorized_request(Method::POST, "/v1/audio/transcriptions", Body::from(body));
+            request.headers_mut().insert(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}")
+                    .parse()
+                    .unwrap(),
+            );
+            request
+        };
+
+        let json_response = app.clone().oneshot(make_request(false)).await.unwrap();
+        assert_eq!(json_response.status(), StatusCode::OK);
+        assert_eq!(
+            json_response.headers()[header::CONTENT_TYPE],
+            "application/json"
+        );
+        let json_body = to_bytes(json_response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json_body: Value = serde_json::from_slice(&json_body).unwrap();
+        assert_eq!(json_body["text"], "Hello.");
+
+        let response = app.oneshot(make_request(true)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/event-stream; charset=utf-8"
+        );
+        let response_body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let response_body = std::str::from_utf8(&response_body).unwrap();
+        assert!(response_body.contains("event: transcript.text.delta"));
+        assert!(response_body.contains("\"delta\":\"Hello.\""));
+        assert!(response_body.contains("\"type\":\"transcript.text.done\""));
+        assert!(response_body.contains("\"code\":\"en\""));
+        let requests = capture.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].dashscope_sse.as_deref(), Some("disable"));
+        assert_eq!(requests[1].dashscope_sse.as_deref(), Some("enable"));
+
+        mock_handle.abort();
+        state.compatible_accounts.lock().unwrap().clear();
+    }
+
+    #[tokio::test]
+    async fn ac_004_v1_proxy_rejects_malformed_and_unsupported_asr_inputs() {
+        let (base_url, capture, mock_handle) = spawn_http_mock().await;
+        let state = test_app_state();
+        configure_qwen_account(&state, &base_url);
+        let app = proxy_router(state.clone());
+        let boundary = "invalid-asr-boundary";
+        let file_part = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFFmock-audio\r\n"
+        );
+        let model_part = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ncmp:qwen-audio-3.0-asr-flash\r\n"
+        );
+        let format_part = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\ndiarized_json\r\n"
+        );
+        let cases = [
+            "malformed multipart boundary".to_string(),
+            format!("{file_part}--{boundary}--\r\n"),
+            format!("{model_part}--{boundary}--\r\n"),
+            format!("{model_part}{format_part}{file_part}--{boundary}--\r\n"),
+        ];
+        for body in cases {
+            let mut request =
+                authorized_request(Method::POST, "/v1/audio/transcriptions", Body::from(body));
+            request.headers_mut().insert(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}")
+                    .parse()
+                    .unwrap(),
+            );
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+        assert!(capture.requests.lock().unwrap().is_empty());
+
+        mock_handle.abort();
+        state.compatible_accounts.lock().unwrap().clear();
+    }
+
+    #[tokio::test]
+    async fn ac_007_v1_proxy_minimax_h3_image_generation_uses_current_api_contract() {
+        let (base_url, capture, mock_handle) = spawn_http_mock().await;
+        *capture.reply.lock().unwrap() = Some(HttpMockReply {
+            status: StatusCode::OK,
+            content_type: "application/json".into(),
+            body: Bytes::from_static(
+                br#"{"created":1792308690,"data":[{"url":"https://image.example.test/output.jpg","size":"2720x1536","revised_prompt":"A yellow mug"}],"output_format":"jpeg","usage":{"input_tokens":2,"output_tokens":3,"total_tokens":5}}"#,
+            ),
+        });
+        let state = test_app_state();
+        *state.minimax_accounts.lock().unwrap() = vec![target::minimax::accounts::MiniMaxAccount {
+            account_id: "mock-minimax".into(),
+            label: "local MiniMax mock".into(),
+            api_key: "mock-minimax-secret".into(),
+            base_url: Some(format!("{base_url}/v1")),
+            enabled: true,
+            ..Default::default()
+        }];
+        let app = proxy_router(state.clone());
+        let response = app
+            .oneshot(authorized_request(
+                Method::POST,
+                "/v1/images/generations",
+                Body::from(
+                    r#"{"model":"min:MiniMax-H3-Image","prompt":"A yellow mug","size":"2720x1536","n":1}"#,
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(value["model"], "MiniMax-H3-Image");
+        assert_eq!(value["provider"], "minimax");
+        assert_eq!(
+            value["data"][0]["url"],
+            "https://image.example.test/output.jpg"
+        );
+        let requests = capture.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].path, "/v1/images/generations");
+        assert_eq!(
+            requests[0].authorization.as_deref(),
+            Some("Bearer mock-minimax-secret")
+        );
+        let upstream_body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(upstream_body["model"], "MiniMax-H3-Image");
+        assert_eq!(upstream_body["size"], "2720x1536");
+        drop(requests);
+        mock_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn ac_007_v1_proxy_minimax_h3_image_sse_uses_current_endpoint_and_relays_events() {
+        let (base_url, capture, mock_handle) = spawn_http_mock().await;
+        *capture.reply.lock().unwrap() = Some(HttpMockReply {
+            status: StatusCode::OK,
+            content_type: "text/event-stream; charset=utf-8".into(),
+            body: Bytes::from_static(
+                b"event: image_generation.completed\ndata: {\"type\":\"image_generation.completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":2,\"total_tokens\":3},\"data\":[{\"url\":\"https://image.example.test/stream.jpg\"}]}\n\n",
+            ),
+        });
+        let state = test_app_state();
+        *state.minimax_accounts.lock().unwrap() = vec![target::minimax::accounts::MiniMaxAccount {
+            account_id: "mock-minimax".into(),
+            label: "local MiniMax mock".into(),
+            api_key: "mock-minimax-secret".into(),
+            base_url: Some(format!("{base_url}/v1")),
+            enabled: true,
+            ..Default::default()
+        }];
+        let app = proxy_router(state.clone());
+        let response = app
+            .oneshot(authorized_request(
+                Method::POST,
+                "/v1/images/generations",
+                Body::from(
+                    r#"{"model":"min:MiniMax-H3-Image","prompt":"A blue vase","size":"1024x1024","stream":true}"#,
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/event-stream; charset=utf-8"
+        );
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = std::str::from_utf8(&body).unwrap();
+        assert!(body.contains("image_generation.completed"));
+        assert!(body.contains("https://image.example.test/stream.jpg"));
+
+        let requests = capture.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, Method::POST);
+        assert_eq!(requests[0].path, "/v1/images/generations");
+        assert_eq!(
+            requests[0].authorization.as_deref(),
+            Some("Bearer mock-minimax-secret")
+        );
+        let payload: Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(payload["model"], "MiniMax-H3-Image");
+        assert_eq!(payload["stream"], true);
+        drop(requests);
+        mock_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn ac_007_v1_proxy_minimax_video_generation_then_poll_returns_download_url() {
+        let (base_url, capture, mock_handle) = spawn_http_mock().await;
+        let state = test_app_state();
+        *state.minimax_accounts.lock().unwrap() = vec![target::minimax::accounts::MiniMaxAccount {
+            account_id: "mock-minimax".into(),
+            label: "local MiniMax mock".into(),
+            api_key: "mock-minimax-secret".into(),
+            base_url: Some(format!("{base_url}/v1")),
+            enabled: true,
+            ..Default::default()
+        }];
+        let app = proxy_router(state.clone());
+        *capture.reply.lock().unwrap() = Some(HttpMockReply {
+            status: StatusCode::OK,
+            content_type: "application/json".into(),
+            body: Bytes::from_static(br#"{"task_id":"task_123"}"#),
+        });
+        let created = app
+            .clone()
+            .oneshot(authorized_request(
+                Method::POST,
+                "/v1/videos/generations",
+                Body::from(
+                    r#"{"model":"min:MiniMax-H3","prompt":"A mug rotates","duration":5,"resolution":"768P","ratio":"16:9"}"#,
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::OK);
+        let created: Value =
+            serde_json::from_slice(&to_bytes(created.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(created["id"], "task_123");
+        assert_eq!(created["status"], "queued");
+
+        *capture.reply.lock().unwrap() = Some(HttpMockReply {
+            status: StatusCode::OK,
+            content_type: "application/json".into(),
+            body: Bytes::from_static(
+                br#"{"task":{"id":"task_123","model":"MiniMax-H3","status":"succeeded","content":{"url":"https://video.example.test/result.mp4"}}}"#,
+            ),
+        });
+        let status = app
+            .oneshot(authorized_request(
+                Method::GET,
+                "/v1/videos/task_123",
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(status.status(), StatusCode::OK);
+        let status: Value =
+            serde_json::from_slice(&to_bytes(status.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(status["status"], "completed");
+        assert_eq!(status["url"], "https://video.example.test/result.mp4");
+        let requests = capture.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].path, "/v2/video_generation");
+        assert_eq!(requests[1].path, "/v2/query/video_generation/task_123");
+        assert!(requests.iter().all(|request| {
+            request.authorization.as_deref() == Some("Bearer mock-minimax-secret")
+        }));
+        drop(requests);
+        mock_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn ac_007_v1_proxy_minimax_legacy_video_generation_polls_file_and_returns_temporary_download_url(
+    ) {
+        let (base_url, capture, mock_handle) = spawn_http_mock().await;
+        let state = test_app_state();
+        *state.minimax_accounts.lock().unwrap() = vec![target::minimax::accounts::MiniMaxAccount {
+            account_id: "mock-minimax-legacy".into(),
+            label: "local MiniMax legacy mock".into(),
+            api_key: "mock-minimax-legacy-secret".into(),
+            base_url: Some(format!("{base_url}/v1")),
+            enabled: true,
+            ..Default::default()
+        }];
+        let app = proxy_router(state.clone());
+        let created = app
+            .clone()
+            .oneshot(authorized_request(
+                Method::POST,
+                "/v1/videos/generations",
+                Body::from(
+                    r#"{"model":"min:MiniMax-Hailuo-2.3","prompt":"A paper boat crosses a pond","duration":6,"resolution":"768P"}"#,
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::OK);
+        let created: Value =
+            serde_json::from_slice(&to_bytes(created.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(created["id"], "legacy_task_123");
+        assert_eq!(created["model"], "MiniMax-Hailuo-2.3");
+        assert_eq!(created["status"], "queued");
+
+        let status = app
+            .oneshot(authorized_request(
+                Method::GET,
+                "/v1/videos/legacy_task_123",
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(status.status(), StatusCode::OK);
+        let status: Value =
+            serde_json::from_slice(&to_bytes(status.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(status["id"], "legacy_task_123");
+        assert_eq!(status["status"], "completed");
+        assert_eq!(status["provider_status"], "Success");
+        assert_eq!(status["file_id"], "legacy_file_456");
+        assert_eq!(status["url"], "https://download.example.test/legacy.mp4");
+
+        let requests = capture.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].method, Method::POST);
+        assert_eq!(requests[0].path, "/v1/video_generation");
+        let create_payload: Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(create_payload["model"], "MiniMax-Hailuo-2.3");
+        assert_eq!(create_payload["prompt"], "A paper boat crosses a pond");
+        assert_eq!(create_payload["duration"], 6);
+        assert_eq!(create_payload["resolution"], "768P");
+        assert_eq!(requests[1].method, Method::GET);
+        assert_eq!(requests[1].path, "/v1/query/video_generation");
+        assert_eq!(
+            requests[1].query.as_deref(),
+            Some("task_id=legacy_task_123")
+        );
+        assert_eq!(requests[2].method, Method::GET);
+        assert_eq!(requests[2].path, "/v1/files/retrieve");
+        assert_eq!(
+            requests[2].query.as_deref(),
+            Some("file_id=legacy_file_456")
+        );
+        assert!(requests.iter().all(|request| {
+            request.authorization.as_deref() == Some("Bearer mock-minimax-legacy-secret")
+        }));
+        drop(requests);
+        mock_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn ac_007_v1_proxy_grok_video_creation_and_provider_specific_poll_work() {
+        let (base_url, capture, mock_handle) = spawn_http_mock().await;
+        let state = test_app_state();
+        *state.grok_accounts.lock().unwrap() = vec![target::grok::accounts::GrokAccount {
+            label: "local Grok mock".into(),
+            access_token: "mock-grok-secret".into(),
+            token_type: "Bearer".into(),
+            api_base_url: Some(format!("{base_url}/v1")),
+            enabled: true,
+            ..Default::default()
+        }];
+        let app = proxy_router(state.clone());
+        *capture.reply.lock().unwrap() = Some(HttpMockReply {
+            status: StatusCode::OK,
+            content_type: "application/json".into(),
+            body: Bytes::from_static(br#"{"request_id":"video_123","status":"pending"}"#),
+        });
+        let created = app
+            .clone()
+            .oneshot(authorized_request(
+                Method::POST,
+                "/v1/videos/generations",
+                Body::from(r#"{"model":"grk:grok-imagine-video-1.5","prompt":"A waterfall"}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::OK);
+        let created: Value =
+            serde_json::from_slice(&to_bytes(created.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(created["id"], "video_123");
+        assert_eq!(created["status"], "queued");
+        assert_eq!(created["status_url"], "/v1/videos/video_123?provider=grk");
+
+        *capture.reply.lock().unwrap() = Some(HttpMockReply {
+            status: StatusCode::OK,
+            content_type: "application/json".into(),
+            body: Bytes::from_static(
+                br#"{"request_id":"video_123","status":"done","video":{"url":"https://video.example.test/grok.mp4"}}"#,
+            ),
+        });
+        let status = app
+            .oneshot(authorized_request(
+                Method::GET,
+                &created["status_url"].as_str().unwrap(),
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        let status_code = status.status();
+        let status_body = to_bytes(status.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(
+            status_code,
+            StatusCode::OK,
+            "{}; captured requests: {:?}",
+            String::from_utf8_lossy(&status_body),
+            capture
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|request| (&request.method, &request.path))
+                .collect::<Vec<_>>()
+        );
+        let status: Value = serde_json::from_slice(&status_body).unwrap();
+        assert_eq!(status["status"], "completed");
+        assert_eq!(status["provider_status"], "done");
+        assert_eq!(status["url"], "https://video.example.test/grok.mp4");
+
+        let requests = capture.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].path, "/v1/videos/generations");
+        assert_eq!(requests[1].path, "/v1/videos/video_123");
+        assert!(requests.iter().all(|request| {
+            request.authorization.as_deref() == Some("Bearer mock-grok-secret")
+        }));
+        let generation_body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(generation_body["model"], "grok-imagine-video-1.5");
+        drop(requests);
+        mock_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn ac_007_grok_image_model_is_validated_before_upstream_dispatch() {
+        let (base_url, capture, mock_handle) = spawn_http_mock().await;
+        let state = test_app_state();
+        *state.grok_accounts.lock().unwrap() = vec![target::grok::accounts::GrokAccount {
+            label: "local Grok mock".into(),
+            access_token: "mock-grok-secret".into(),
+            token_type: "Bearer".into(),
+            api_base_url: Some(format!("{base_url}/v1")),
+            enabled: true,
+            ..Default::default()
+        }];
+        let app = proxy_router(state.clone());
+        for model in ["grok-4.7", "grok-imagine-image-2.1"] {
+            let response = app
+                .clone()
+                .oneshot(authorized_request(
+                    Method::POST,
+                    "/v1/images/generations",
+                    Body::from(format!(r#"{{"model":"grk:{model}","prompt":"A mug"}}"#)),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{model}");
+        }
+        assert!(capture.requests.lock().unwrap().is_empty());
+        mock_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn ac_007_v1_proxy_grok_image_generation_uses_imagine_image_model() {
+        let (base_url, capture, mock_handle) = spawn_http_mock().await;
+        *capture.reply.lock().unwrap() = Some(HttpMockReply {
+            status: StatusCode::OK,
+            content_type: "application/json".into(),
+            body: Bytes::from_static(
+                br#"{"created":1792308690,"data":[{"url":"https://image.example.test/grok.png"}]}"#,
+            ),
+        });
+        let state = test_app_state();
+        *state.grok_accounts.lock().unwrap() = vec![target::grok::accounts::GrokAccount {
+            label: "local Grok mock".into(),
+            access_token: "mock-grok-secret".into(),
+            token_type: "Bearer".into(),
+            api_base_url: Some(format!("{base_url}/v1")),
+            enabled: true,
+            ..Default::default()
+        }];
+        let app = proxy_router(state.clone());
+        let response = app
+            .oneshot(authorized_request(
+                Method::POST,
+                "/v1/images/generations",
+                Body::from(r#"{"model":"grk:grok-imagine-image-2.0","prompt":"A blue vase"}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(
+            body["data"][0]["url"],
+            "https://image.example.test/grok.png"
+        );
+
+        let requests = capture.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, Method::POST);
+        assert_eq!(requests[0].path, "/v1/images/generations");
+        assert_eq!(
+            requests[0].authorization.as_deref(),
+            Some("Bearer mock-grok-secret")
+        );
+        let payload: Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(payload["model"], "grok-imagine-image-2.0");
+        drop(requests);
+        mock_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn ac_011_v1_proxy_redacts_grok_and_minimax_media_errors() {
+        let (base_url, capture, mock_handle) = spawn_http_mock().await;
+        let state = test_app_state();
+        *state.grok_accounts.lock().unwrap() = vec![target::grok::accounts::GrokAccount {
+            label: "local Grok mock".into(),
+            access_token: "mock-grok-secret".into(),
+            token_type: "Bearer".into(),
+            api_base_url: Some(format!("{base_url}/v1")),
+            enabled: true,
+            ..Default::default()
+        }];
+        *state.minimax_accounts.lock().unwrap() = vec![target::minimax::accounts::MiniMaxAccount {
+            account_id: "mock-minimax".into(),
+            label: "local MiniMax mock".into(),
+            api_key: "mock-minimax-secret".into(),
+            base_url: Some(format!("{base_url}/v1")),
+            enabled: true,
+            ..Default::default()
+        }];
+        let app = proxy_router(state.clone());
+
+        *capture.reply.lock().unwrap() = Some(HttpMockReply {
+            status: StatusCode::BAD_REQUEST,
+            content_type: "application/json".into(),
+            body: Bytes::from_static(
+                br#"{"error":{"message":"secret sk-grok-provider-key https://private.example/?audio=secret"}}"#,
+            ),
+        });
+        let grok = app
+            .clone()
+            .oneshot(authorized_request(
+                Method::POST,
+                "/v1/images/generations",
+                Body::from(r#"{"model":"grk:grok-imagine-image-2.0","prompt":"A vase"}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(grok.status(), StatusCode::BAD_REQUEST);
+        let grok_body = to_bytes(grok.into_body(), usize::MAX).await.unwrap();
+        let grok_body = std::str::from_utf8(&grok_body).unwrap();
+        assert!(grok_body.contains("Upstream rejected the request"));
+        assert!(!grok_body.contains("sk-grok-provider-key"));
+        assert!(!grok_body.contains("private.example"));
+
+        *capture.reply.lock().unwrap() = Some(HttpMockReply {
+            status: StatusCode::OK,
+            content_type: "application/json".into(),
+            body: Bytes::from_static(
+                br#"{"error":{"message":"secret Grok success-status error"}}"#,
+            ),
+        });
+        let grok_success_error_state = test_app_state();
+        *grok_success_error_state.grok_accounts.lock().unwrap() =
+            vec![target::grok::accounts::GrokAccount {
+                label: "local Grok success error mock".into(),
+                access_token: "mock-grok-success-error-secret".into(),
+                token_type: "Bearer".into(),
+                api_base_url: Some(format!("{base_url}/v1")),
+                enabled: true,
+                ..Default::default()
+            }];
+        let grok_success_error = proxy_router(grok_success_error_state.clone())
+            .oneshot(authorized_request(
+                Method::POST,
+                "/v1/images/generations",
+                Body::from(r#"{"model":"grk:grok-imagine-image-2.0","prompt":"A vase"}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(grok_success_error.status(), StatusCode::BAD_GATEWAY);
+        let grok_success_error_body = to_bytes(grok_success_error.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let grok_success_error_body = std::str::from_utf8(&grok_success_error_body).unwrap();
+        assert!(grok_success_error_body.contains("Grok media generation failed"));
+        assert!(!grok_success_error_body.contains("secret Grok success-status error"));
+        let grok_error_history = grok_success_error_state.stats.lock().unwrap();
+        let grok_error = grok_error_history.grok_accounts[0]
+            .last_error_message
+            .as_deref()
+            .unwrap();
+        assert!(!grok_error.contains("secret Grok success-status error"));
+        assert!(grok_error.len() <= 160);
+
+        *capture.reply.lock().unwrap() = Some(HttpMockReply {
+            status: StatusCode::BAD_REQUEST,
+            content_type: "application/json".into(),
+            body: Bytes::from_static(
+                br#"{"error":{"message":"secret sk-minimax-provider-key https://private.example/?audio=secret"}}"#,
+            ),
+        });
+        let minimax = app
+            .clone()
+            .oneshot(authorized_request(
+                Method::POST,
+                "/v1/images/generations",
+                Body::from(
+                    r#"{"model":"min:MiniMax-H3-Image","prompt":"A vase","size":"1024x1024"}"#,
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(minimax.status(), StatusCode::BAD_REQUEST);
+        let minimax_body = to_bytes(minimax.into_body(), usize::MAX).await.unwrap();
+        let minimax_body = std::str::from_utf8(&minimax_body).unwrap();
+        assert!(minimax_body.contains("Upstream rejected the request"));
+        assert!(!minimax_body.contains("sk-minimax-provider-key"));
+        assert!(!minimax_body.contains("private.example"));
+
+        *capture.reply.lock().unwrap() = Some(HttpMockReply {
+            status: StatusCode::OK,
+            content_type: "text/event-stream".into(),
+            body: Bytes::from_static(
+                b"data: {\"type\":\"error\",\"error\":{\"message\":\"secret stream provider data\"}}\n\n",
+            ),
+        });
+        let stream_state = test_app_state();
+        *stream_state.minimax_accounts.lock().unwrap() =
+            vec![target::minimax::accounts::MiniMaxAccount {
+                account_id: "mock-minimax-stream".into(),
+                label: "local MiniMax stream mock".into(),
+                api_key: "mock-minimax-stream-secret".into(),
+                base_url: Some(format!("{base_url}/v1")),
+                enabled: true,
+                ..Default::default()
+            }];
+        let minimax_stream = proxy_router(stream_state.clone())
+            .oneshot(authorized_request(
+                Method::POST,
+                "/v1/images/generations",
+                Body::from(
+                    r#"{"model":"min:MiniMax-H3-Image","prompt":"A vase","size":"1024x1024","stream":true}"#,
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(minimax_stream.status(), StatusCode::OK);
+        let stream_body = to_bytes(minimax_stream.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let stream_body = std::str::from_utf8(&stream_body).unwrap();
+        assert!(
+            stream_body.contains("MiniMax image generation failed"),
+            "stream body: {stream_body}"
+        );
+        assert!(!stream_body.contains("secret stream provider data"));
+
+        let stats = state.stats.lock().unwrap();
+        for error in [
+            stats.grok_accounts[0]
+                .last_error_message
+                .as_deref()
+                .unwrap(),
+            stats.minimax_accounts[0]
+                .last_error_message
+                .as_deref()
+                .unwrap(),
+        ] {
+            assert!(!error.contains("sk-grok-provider-key"));
+            assert!(!error.contains("sk-minimax-provider-key"));
+            assert!(!error.contains("private.example"));
+            assert!(!error.contains("secret stream provider data"));
+            assert!(error.len() <= 160);
+        }
+        let stream_error = stream_state.stats.lock().unwrap().minimax_accounts[0]
+            .last_error_message
+            .clone()
+            .unwrap();
+        assert!(!stream_error.contains("secret stream provider data"));
+
+        assert_eq!(capture.requests.lock().unwrap().len(), 4);
+        mock_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn ac_012_v1_proxy_minimax_video_poll_returns_normalized_state_and_url() {
+        let (base_url, capture, mock_handle) = spawn_http_mock().await;
+        let state = test_app_state();
+        *state.minimax_accounts.lock().unwrap() = vec![target::minimax::accounts::MiniMaxAccount {
+            account_id: "mock-minimax".into(),
+            label: "local MiniMax mock".into(),
+            api_key: "mock-minimax-secret".into(),
+            base_url: Some(base_url),
+            enabled: true,
+            ..Default::default()
+        }];
+        let app = proxy_router(state.clone());
+        let response = app
+            .oneshot(authorized_request(
+                Method::GET,
+                "/v1/videos/task_123",
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(value["status"], "completed");
+        assert_eq!(value["url"], "https://video.example.test/result.mp4");
+        let requests = capture.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].path, "/v2/query/video_generation/task_123");
+        assert_eq!(
+            requests[0].authorization.as_deref(),
+            Some("Bearer mock-minimax-secret")
+        );
+        drop(requests);
+        mock_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn ac_010_managed_request_quota_is_reserved_and_settled_for_audio() {
+        let access = api_keys::ApiKeyAccess {
+            quota: Some(api_key_quota::QuotaPolicy {
+                timezone: "UTC".into(),
+                rules: vec![api_key_quota::QuotaRule {
+                    metric: api_key_quota::QuotaMetric::Requests,
+                    period: api_key_quota::QuotaPeriod::Daily,
+                    limit: 1,
+                }],
+            }),
+            ..Default::default()
+        };
+        let (state, api_key, directory) = managed_key_state(access);
+        let (base_url, capture, mock_handle) = spawn_http_mock().await;
+        configure_qwen_account(&state, &base_url);
+        let app = proxy_router(state.clone());
+        let request = || {
+            managed_authorized_request(
+                Method::POST,
+                "/v1/audio/speech",
+                Body::from(
+                    r#"{"model":"cmp:qwen-audio-3.0-tts-plus","input":"Hello","voice":"longan"}"#,
+                ),
+                &api_key,
+            )
+        };
+        let first = app.clone().oneshot(request()).await.unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        let _ = to_bytes(first.into_body(), usize::MAX).await.unwrap();
+        let second = app.oneshot(request()).await.unwrap();
+        assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(capture.requests.lock().unwrap().len(), 1);
+
+        mock_handle.abort();
+        state.compatible_accounts.lock().unwrap().clear();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn ac_010_managed_request_quota_is_reserved_and_settled_for_asr() {
+        let access = api_keys::ApiKeyAccess {
+            quota: Some(api_key_quota::QuotaPolicy {
+                timezone: "UTC".into(),
+                rules: vec![api_key_quota::QuotaRule {
+                    metric: api_key_quota::QuotaMetric::Requests,
+                    period: api_key_quota::QuotaPeriod::Daily,
+                    limit: 1,
+                }],
+            }),
+            ..Default::default()
+        };
+        let (state, api_key, directory) = managed_key_state(access);
+        let (base_url, capture, mock_handle) = spawn_http_mock().await;
+        configure_qwen_account(&state, &base_url);
+        let app = proxy_router(state.clone());
+        let make_request = || {
+            let boundary = "asr-request-quota-boundary";
+            let body = format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ncmp:qwen-audio-3.0-asr-flash\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFFmock-audio\r\n--{boundary}--\r\n"
+            );
+            let mut request = managed_authorized_request(
+                Method::POST,
+                "/v1/audio/transcriptions",
+                Body::from(body),
+                &api_key,
+            );
+            request.headers_mut().insert(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}")
+                    .parse()
+                    .unwrap(),
+            );
+            request
+        };
+        let first = app.clone().oneshot(make_request()).await.unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        let _ = to_bytes(first.into_body(), usize::MAX).await.unwrap();
+        let second = app.oneshot(make_request()).await.unwrap();
+        assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(capture.requests.lock().unwrap().len(), 1);
+
+        mock_handle.abort();
+        state.compatible_accounts.lock().unwrap().clear();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn ac_010_cancelled_tts_stream_settles_request_quota_once() {
+        let access = api_keys::ApiKeyAccess {
+            quota: Some(api_key_quota::QuotaPolicy {
+                timezone: "UTC".into(),
+                rules: vec![api_key_quota::QuotaRule {
+                    metric: api_key_quota::QuotaMetric::Requests,
+                    period: api_key_quota::QuotaPeriod::Daily,
+                    limit: 1,
+                }],
+            }),
+            ..Default::default()
+        };
+        let (state, api_key, directory) = managed_key_state(access);
+        let (base_url, capture, mock_handle) = spawn_slow_tts_mock().await;
+        configure_qwen_account(&state, &base_url);
+        let app = proxy_router(state.clone());
+        let request = || {
+            managed_authorized_request(
+                Method::POST,
+                "/v1/audio/speech",
+                Body::from(
+                    r#"{"model":"cmp:qwen-audio-3.0-tts-plus","input":"Hello","voice":"longan","stream":true}"#,
+                ),
+                &api_key,
+            )
+        };
+        let response = app.clone().oneshot(request()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body().into_data_stream();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), body.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            Bytes::from_static(b"audio-start")
+        );
+        drop(body);
+        assert_eq!(state.stats.lock().unwrap().total_errors, 1);
+
+        let second = app.oneshot(request()).await.unwrap();
+        assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(*capture.requests.lock().unwrap(), 1);
+
+        mock_handle.abort();
+        state.compatible_accounts.lock().unwrap().clear();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn ac_010_managed_input_token_caps_fail_closed_for_asr_and_realtime() {
+        let access = api_keys::ApiKeyAccess {
+            prompt_token_limit: Some(1000),
+            ..Default::default()
+        };
+        let (state, api_key, directory) = managed_key_state(access);
+        let (base_url, http_capture, http_handle) = spawn_http_mock().await;
+        configure_qwen_account(&state, &base_url);
+        let app = proxy_router(state.clone());
+        let boundary = "strict-audio-policy-boundary";
+        let body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ncmp:qwen-audio-3.0-asr-flash\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFFmock-audio\r\n--{boundary}--\r\n"
+        );
+        let mut request = managed_authorized_request(
+            Method::POST,
+            "/v1/audio/transcriptions",
+            Body::from(body),
+            &api_key,
+        );
+        request.headers_mut().insert(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}")
+                .parse()
+                .unwrap(),
+        );
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(http_capture.requests.lock().unwrap().is_empty());
+
+        let (provider_url, ws_capture, provider_handle) = spawn_websocket_mock().await;
+        configure_qwen_account(&state, &provider_url);
+        let gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway_address = gateway.local_addr().unwrap();
+        let gateway_handle = tokio::spawn(async move {
+            axum::serve(gateway, proxy_router(state)).await.unwrap();
+        });
+        let url =
+            format!("ws://{gateway_address}/v1/realtime?model=cmp%3Aqwen-audio-3.0-realtime-plus");
+        let mut request = url.into_client_request().unwrap();
+        request.headers_mut().insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {api_key}")).unwrap(),
+        );
+        let error = tokio_tungstenite::connect_async(request).await.unwrap_err();
+        assert!(matches!(
+            error,
+            tokio_tungstenite::tungstenite::Error::Http(response)
+                if response.status() == StatusCode::BAD_REQUEST
+        ));
+        assert!(ws_capture.authorization.lock().unwrap().is_none());
+
+        http_handle.abort();
+        provider_handle.abort();
+        gateway_handle.abort();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn ac_010_tts_caps_and_input_budgets_fail_before_provider_dispatch() {
+        let (base_url, capture, mock_handle) = spawn_http_mock().await;
+        let accesses = [
+            api_keys::ApiKeyAccess {
+                prompt_token_limit: Some(1),
+                ..Default::default()
+            },
+            api_keys::ApiKeyAccess {
+                input_token_budget: Some(api_keys::ApiKeyInputTokenBudget {
+                    limit: 1,
+                    period: api_keys::ApiKeyBudgetPeriod::Lifetime,
+                }),
+                ..Default::default()
+            },
+        ];
+        let long_input = "x".repeat(1024);
+        for access in accesses {
+            let (state, api_key, directory) = managed_key_state(access);
+            configure_qwen_account(&state, &base_url);
+            let response = proxy_router(state.clone())
+                .oneshot(managed_authorized_request(
+                    Method::POST,
+                    "/v1/audio/speech",
+                    Body::from(
+                        json!({
+                            "model":"cmp:qwen-audio-3.0-tts-plus",
+                            "input":long_input,
+                            "voice":"longan"
+                        })
+                        .to_string(),
+                    ),
+                    &api_key,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert!(capture.requests.lock().unwrap().is_empty());
+
+            state.compatible_accounts.lock().unwrap().clear();
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+
+        mock_handle.abort();
+    }
+
+    #[derive(Clone, Default)]
+    struct WebSocketCapture {
+        handshakes: Arc<Mutex<usize>>,
+        authorization: Arc<Mutex<Option<String>>>,
+        query: Arc<Mutex<Option<String>>>,
+        received_text: Arc<Mutex<Vec<String>>>,
+        received_binary: Arc<Mutex<Vec<Vec<u8>>>>,
+        received_ping: Arc<Mutex<Vec<Vec<u8>>>>,
+        received_pong: Arc<Mutex<Vec<Vec<u8>>>>,
+        received_close: Arc<Mutex<bool>>,
+        handshake_status: Arc<Mutex<Option<StatusCode>>>,
+        provider_error_frame: Arc<Mutex<Option<String>>>,
+        provider_close_reason: Arc<Mutex<Option<String>>>,
+    }
+
+    async fn websocket_mock(
+        State(capture): State<WebSocketCapture>,
+        OriginalUri(uri): OriginalUri,
+        headers: HeaderMap,
+        upgrade: WebSocketUpgrade,
+    ) -> Response {
+        *capture.handshakes.lock().unwrap() += 1;
+        *capture.authorization.lock().unwrap() = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        *capture.query.lock().unwrap() = uri.query().map(str::to_string);
+        if let Some(status) = *capture.handshake_status.lock().unwrap() {
+            return (status, "provider secret detail").into_response();
+        }
+        upgrade.on_upgrade(move |mut socket| async move {
+            while let Some(Ok(message)) = socket.recv().await {
+                match message {
+                    AxumMessage::Text(text) => {
+                        capture.received_text.lock().unwrap().push(text.to_string());
+                        let error_frame = capture.provider_error_frame.lock().unwrap().clone();
+                        if let Some(error_frame) = error_frame {
+                            let _ = socket.send(AxumMessage::Text(error_frame)).await;
+                            break;
+                        }
+                        let provider_close_reason =
+                            { capture.provider_close_reason.lock().unwrap().clone() };
+                        if let Some(reason) = provider_close_reason {
+                            let _ = socket
+                                .send(AxumMessage::Close(Some(AxumCloseFrame {
+                                    code: 4000,
+                                    reason: reason.into(),
+                                })))
+                                .await;
+                            break;
+                        }
+                        if socket
+                            .send(AxumMessage::Text(format!("upstream:{text}")))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    AxumMessage::Binary(bytes) => {
+                        capture.received_binary.lock().unwrap().push(bytes.to_vec());
+                        if socket.send(AxumMessage::Binary(bytes)).await.is_err() {
+                            break;
+                        }
+                    }
+                    AxumMessage::Ping(bytes) => {
+                        capture.received_ping.lock().unwrap().push(bytes.to_vec());
+                        if socket.send(AxumMessage::Pong(bytes)).await.is_err() {
+                            break;
+                        }
+                    }
+                    AxumMessage::Pong(bytes) => {
+                        capture.received_pong.lock().unwrap().push(bytes.to_vec());
+                    }
+                    AxumMessage::Close(frame) => {
+                        *capture.received_close.lock().unwrap() = true;
+                        let _ = socket.send(AxumMessage::Close(frame)).await;
+                        break;
+                    }
+                }
+            }
+        })
+    }
+
+    async fn spawn_websocket_mock() -> (String, WebSocketCapture, JoinHandle<()>) {
+        let capture = WebSocketCapture::default();
+        let app = Router::new()
+            .route("/api-ws/v1/realtime", get(websocket_mock))
+            .with_state(capture.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{address}"), capture, handle)
+    }
+
+    #[tokio::test]
+    async fn ac_012_v1_realtime_route_authenticates_and_forwards_text_and_binary_frames() {
+        let (provider_url, capture, provider_handle) = spawn_websocket_mock().await;
+        let (state, api_key, directory) = managed_key_state(Default::default());
+        configure_qwen_account(&state, &provider_url);
+        let gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway_address = gateway.local_addr().unwrap();
+        let gateway_handle = tokio::spawn(async move {
+            axum::serve(gateway, proxy_router(state)).await.unwrap();
+        });
+        let url =
+            format!("ws://{gateway_address}/v1/realtime?model=cmp%3Aqwen-audio-3.0-realtime-plus");
+        let mut request = url.into_client_request().unwrap();
+        request.headers_mut().insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {api_key}")).unwrap(),
+        );
+        let (mut client, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+        client
+            .send(Message::Text("hello gateway".into()))
+            .await
+            .unwrap();
+        let text = tokio::time::timeout(Duration::from_secs(3), client.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(text.into_text().unwrap(), "upstream:hello gateway");
+        client
+            .send(Message::Binary(vec![1, 2, 255].into()))
+            .await
+            .unwrap();
+        let binary = tokio::time::timeout(Duration::from_secs(3), client.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(binary.into_data().as_ref(), &[1, 2, 255]);
+        client.send(Message::Ping(vec![7, 9].into())).await.unwrap();
+        let pong = tokio::time::timeout(Duration::from_secs(3), client.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(pong, Message::Pong(ref bytes) if bytes.as_ref() == [7, 9]));
+        client.send(Message::Pong(vec![3].into())).await.unwrap();
+        client.close(None).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if *capture.received_close.lock().unwrap()
+                    && capture.received_pong.lock().unwrap().as_slice() == [vec![3]]
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            capture.authorization.lock().unwrap().as_deref(),
+            Some("Bearer mock-qwen-secret")
+        );
+        let query = capture.query.lock().unwrap().clone().unwrap();
+        let query: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes())
+            .into_owned()
+            .collect();
+        assert_eq!(
+            query.get("model").map(String::as_str),
+            Some("qwen-audio-3.0-realtime-plus")
+        );
+        assert_eq!(
+            capture.received_text.lock().unwrap().as_slice(),
+            &["hello gateway"]
+        );
+        assert_eq!(
+            capture.received_binary.lock().unwrap().as_slice(),
+            &[vec![1, 2, 255]]
+        );
+        assert_eq!(
+            capture.received_ping.lock().unwrap().as_slice(),
+            &[vec![7, 9]]
+        );
+        assert_eq!(capture.received_pong.lock().unwrap().as_slice(), &[vec![3]]);
+        provider_handle.abort();
+        gateway_handle.abort();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn ac_006_ac_010_realtime_client_disconnect_settles_quota_once() {
+        let access = api_keys::ApiKeyAccess {
+            quota: Some(api_key_quota::QuotaPolicy {
+                timezone: "UTC".into(),
+                rules: vec![api_key_quota::QuotaRule {
+                    metric: api_key_quota::QuotaMetric::Requests,
+                    period: api_key_quota::QuotaPeriod::Daily,
+                    limit: 1,
+                }],
+            }),
+            ..Default::default()
+        };
+        let (state, api_key, directory) = managed_key_state(access);
+        let (provider_url, capture, provider_handle) = spawn_websocket_mock().await;
+        configure_qwen_account(&state, &provider_url);
+        let gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway_address = gateway.local_addr().unwrap();
+        let gateway_handle = tokio::spawn(async move {
+            axum::serve(gateway, proxy_router(state)).await.unwrap();
+        });
+        let url =
+            format!("ws://{gateway_address}/v1/realtime?model=cmp%3Aqwen-audio-3.0-realtime-plus");
+        let make_request = || {
+            let mut request = url.clone().into_client_request().unwrap();
+            request.headers_mut().insert(
+                header::AUTHORIZATION,
+                HeaderValue::from_str(&format!("Bearer {api_key}")).unwrap(),
+            );
+            request
+        };
+        let (client, _) = tokio_tungstenite::connect_async(make_request())
+            .await
+            .unwrap();
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !*capture.received_close.lock().unwrap() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("an abrupt client disconnect must close the upstream session");
+
+        let error = tokio_tungstenite::connect_async(make_request())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            tokio_tungstenite::tungstenite::Error::Http(response)
+                if response.status() == StatusCode::TOO_MANY_REQUESTS
+        ));
+        assert_eq!(*capture.handshakes.lock().unwrap(), 1);
+
+        provider_handle.abort();
+        gateway_handle.abort();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn ac_006_realtime_failed_upstream_handshake_returns_sanitized_gateway_error() {
+        let (provider_url, capture, provider_handle) = spawn_websocket_mock().await;
+        *capture.handshake_status.lock().unwrap() = Some(StatusCode::UNAUTHORIZED);
+        let (state, api_key, directory) = managed_key_state(Default::default());
+        configure_qwen_account(&state, &provider_url);
+        let gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway_address = gateway.local_addr().unwrap();
+        let gateway_handle = tokio::spawn(async move {
+            axum::serve(gateway, proxy_router(state)).await.unwrap();
+        });
+        let url =
+            format!("ws://{gateway_address}/v1/realtime?model=cmp%3Aqwen-audio-3.0-realtime-plus");
+        let mut request = url.into_client_request().unwrap();
+        request.headers_mut().insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {api_key}")).unwrap(),
+        );
+        let error = tokio_tungstenite::connect_async(request).await.unwrap_err();
+        let tokio_tungstenite::tungstenite::Error::Http(response) = error else {
+            panic!("expected a gateway HTTP error response");
+        };
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let response_body =
+            std::str::from_utf8(response.body().as_deref().unwrap_or_default()).unwrap_or_default();
+        assert!(!response_body.contains("provider secret"));
+        assert!(!response_body.contains("mock-qwen-secret"));
+        assert_eq!(
+            capture.authorization.lock().unwrap().as_deref(),
+            Some("Bearer mock-qwen-secret")
+        );
+
+        provider_handle.abort();
+        gateway_handle.abort();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn ac_011_realtime_provider_error_frames_are_sanitized_before_forwarding() {
+        let (provider_url, capture, provider_handle) = spawn_websocket_mock().await;
+        *capture.provider_error_frame.lock().unwrap() = Some(
+            json!({
+                "type":"error",
+                "error":{"message":"mock-qwen-secret https://private.example/download?sig=secret audio bytes"}
+            })
+            .to_string(),
+        );
+        let (state, api_key, directory) = managed_key_state(Default::default());
+        configure_qwen_account(&state, &provider_url);
+        let gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway_address = gateway.local_addr().unwrap();
+        let gateway_handle = tokio::spawn(async move {
+            axum::serve(gateway, proxy_router(state)).await.unwrap();
+        });
+        let url =
+            format!("ws://{gateway_address}/v1/realtime?model=cmp%3Aqwen-audio-3.0-realtime-plus");
+        let mut request = url.into_client_request().unwrap();
+        request.headers_mut().insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {api_key}")).unwrap(),
+        );
+        let (mut client, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+        client
+            .send(Message::Text("trigger error".into()))
+            .await
+            .unwrap();
+        let message = tokio::time::timeout(Duration::from_secs(3), client.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let message: Value = serde_json::from_str(&message.into_text().unwrap()).unwrap();
+        assert_eq!(message["type"], "error");
+        assert_eq!(
+            message["error"]["message"],
+            "Qwen Model Studio realtime request failed"
+        );
+        for secret in [
+            "mock-qwen-secret",
+            "private.example",
+            "sig=secret",
+            "audio bytes",
+        ] {
+            assert!(!message.to_string().contains(secret));
+        }
+
+        provider_handle.abort();
+        gateway_handle.abort();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn ac_011_realtime_provider_close_reasons_are_sanitized_before_forwarding() {
+        let (provider_url, capture, provider_handle) = spawn_websocket_mock().await;
+        *capture.provider_close_reason.lock().unwrap() =
+            Some("mock-qwen-secret https://private.example/download?sig=secret".into());
+        let (state, api_key, directory) = managed_key_state(Default::default());
+        configure_qwen_account(&state, &provider_url);
+        let gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway_address = gateway.local_addr().unwrap();
+        let gateway_handle = tokio::spawn(async move {
+            axum::serve(gateway, proxy_router(state)).await.unwrap();
+        });
+        let url =
+            format!("ws://{gateway_address}/v1/realtime?model=cmp%3Aqwen-audio-3.0-realtime-plus");
+        let mut request = url.into_client_request().unwrap();
+        request.headers_mut().insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {api_key}")).unwrap(),
+        );
+        let (mut client, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+        client
+            .send(Message::Text("trigger close".into()))
+            .await
+            .unwrap();
+        let message = tokio::time::timeout(Duration::from_secs(3), client.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let Message::Close(Some(frame)) = message else {
+            panic!("expected a provider close frame");
+        };
+        assert_eq!(u16::from(frame.code), 4000);
+        assert_eq!(frame.reason, "Qwen Model Studio realtime session closed");
+        for secret in ["mock-qwen-secret", "private.example", "sig=secret"] {
+            assert!(!frame.reason.contains(secret));
+        }
+
+        provider_handle.abort();
+        gateway_handle.abort();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn ac_006_realtime_rejects_missing_gateway_credentials_before_upstream() {
+        let (provider_url, capture, provider_handle) = spawn_websocket_mock().await;
+        let state = test_app_state();
+        configure_qwen_account(&state, &provider_url);
+        let gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway_address = gateway.local_addr().unwrap();
+        let gateway_handle = tokio::spawn(async move {
+            axum::serve(gateway, proxy_router(state)).await.unwrap();
+        });
+        let url =
+            format!("ws://{gateway_address}/v1/realtime?model=cmp%3Aqwen-audio-3.0-realtime-plus");
+        let error = tokio_tungstenite::connect_async(url).await.unwrap_err();
+        assert!(matches!(
+            error,
+            tokio_tungstenite::tungstenite::Error::Http(response)
+                if response.status() == StatusCode::UNAUTHORIZED
+        ));
+        assert!(capture.authorization.lock().unwrap().is_none());
+
+        provider_handle.abort();
+        gateway_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn ac_010_managed_request_quota_is_reserved_and_settled_for_realtime() {
+        let access = api_keys::ApiKeyAccess {
+            quota: Some(api_key_quota::QuotaPolicy {
+                timezone: "UTC".into(),
+                rules: vec![api_key_quota::QuotaRule {
+                    metric: api_key_quota::QuotaMetric::Requests,
+                    period: api_key_quota::QuotaPeriod::Daily,
+                    limit: 1,
+                }],
+            }),
+            ..Default::default()
+        };
+        let (state, api_key, directory) = managed_key_state(access);
+        let (provider_url, capture, provider_handle) = spawn_websocket_mock().await;
+        configure_qwen_account(&state, &provider_url);
+        let gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway_address = gateway.local_addr().unwrap();
+        let gateway_handle = tokio::spawn(async move {
+            axum::serve(gateway, proxy_router(state)).await.unwrap();
+        });
+        let url =
+            format!("ws://{gateway_address}/v1/realtime?model=cmp%3Aqwen-audio-3.0-realtime-plus");
+        let make_request = || {
+            let mut request = url.clone().into_client_request().unwrap();
+            request.headers_mut().insert(
+                header::AUTHORIZATION,
+                HeaderValue::from_str(&format!("Bearer {api_key}")).unwrap(),
+            );
+            request
+        };
+        let (mut client, _) = tokio_tungstenite::connect_async(make_request())
+            .await
+            .unwrap();
+        client.close(None).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !*capture.received_close.lock().unwrap() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let error = tokio_tungstenite::connect_async(make_request())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            tokio_tungstenite::tungstenite::Error::Http(response)
+                if response.status() == StatusCode::TOO_MANY_REQUESTS
+        ));
+        assert_eq!(*capture.handshakes.lock().unwrap(), 1);
+
+        provider_handle.abort();
+        gateway_handle.abort();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn ac_006_realtime_rejects_missing_and_unsupported_models_before_upstream() {
+        let (provider_url, capture, provider_handle) = spawn_websocket_mock().await;
+        let (state, api_key, directory) = managed_key_state(Default::default());
+        configure_qwen_account(&state, &provider_url);
+        let gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway_address = gateway.local_addr().unwrap();
+        let gateway_handle = tokio::spawn(async move {
+            axum::serve(gateway, proxy_router(state)).await.unwrap();
+        });
+        let base = format!("ws://{gateway_address}/v1/realtime");
+        let make_request = |query: &str| {
+            let mut request = format!("{base}{query}").into_client_request().unwrap();
+            request.headers_mut().insert(
+                header::AUTHORIZATION,
+                HeaderValue::from_str(&format!("Bearer {api_key}")).unwrap(),
+            );
+            request
+        };
+
+        for query in ["", "?model=cmp%3Aqwen-audio-3.0-tts-plus"] {
+            let error = tokio_tungstenite::connect_async(make_request(query))
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                error,
+                tokio_tungstenite::tungstenite::Error::Http(response)
+                    if response.status() == StatusCode::BAD_REQUEST
+            ));
+        }
+        assert_eq!(*capture.handshakes.lock().unwrap(), 0);
+        assert!(capture.authorization.lock().unwrap().is_none());
+
+        provider_handle.abort();
+        gateway_handle.abort();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+}
+
 async fn proxy(
     State(state): State<AppState>,
     method: Method,
@@ -18959,8 +21511,18 @@ async fn proxy_routed(
     source_api: SourceApi,
     authenticated: AuthenticatedApiKey,
     has_unmeasurable_content_encoding: bool,
-    routed: RoutedRequest,
+    mut routed: RoutedRequest,
 ) -> Response {
+    // The video status path has no model in its URI. A task created by Grok
+    // is bound locally while the gateway is running; honor that binding
+    // before API-key provider scope, quota preflight, and state scoping.
+    if method == Method::GET && routed.target == TargetModel::MiniMax {
+        if let Some(task_id) = routed.upstream_path.strip_prefix("videos/") {
+            if target::grok::api::has_video_task_binding(&state, task_id) {
+                routed.target = TargetModel::Grok;
+            }
+        }
+    }
     if let Some(provider) = target_provider_access_key(routed.target) {
         if !authenticated.access.allows_provider(provider) {
             queue_api_key_local_policy_denial(
@@ -19352,6 +21914,13 @@ async fn proxy_routed(
                 )
                 .await
                 .into_response(),
+                path if path.starts_with("videos/") => target::grok::api::video_status(
+                    State(state),
+                    headers,
+                    path.trim_start_matches("videos/"),
+                )
+                .await
+                .into_response(),
                 _ => target::grok::api::responses(State(state), headers, routed.upstream_body)
                     .await
                     .into_response(),
@@ -19438,6 +22007,18 @@ async fn proxy_routed(
             };
         }
         TargetModel::Compatible => {
+            if matches!(
+                routed.upstream_path.as_str(),
+                "audio/transcriptions" | "audio/speech"
+            ) {
+                return target::compatible::audio::dispatch(
+                    state,
+                    headers,
+                    &routed.upstream_path,
+                    routed.upstream_body,
+                )
+                .await;
+            }
             return target::compatible::api::dispatch(
                 state,
                 headers,
@@ -20016,6 +22597,16 @@ fn validate_generation_request_body(
     body: &[u8],
     encoded: bool,
 ) -> Result<(), &'static str> {
+    // Audio transcription owns a multipart/form-data contract. The V1 route
+    // has already parsed its model field before target selection; the audio
+    // adapter validates the remaining fields and bytes.
+    if path == "audio/transcriptions" {
+        return if !encoded {
+            Ok(())
+        } else {
+            Err("Generation requests require an uncompressed request body")
+        };
+    }
     if encoded {
         return Err("Generation requests require an uncompressed JSON body");
     }
@@ -20074,6 +22665,12 @@ mod billable_request_method_tests {
         assert!(validate_generation_request_body(
             "images/generations",
             br#"{"prompt":"hello"}"#,
+            false
+        )
+        .is_ok());
+        assert!(validate_generation_request_body(
+            "audio/transcriptions",
+            b"--audio-boundary\r\n...",
             false
         )
         .is_ok());
@@ -22732,6 +25329,17 @@ pub(crate) fn record_request_completed_with_unknown_usage(
     state: &AppState,
     context: &UsageContext,
 ) {
+    record_request_completed_with_unknown_usage_and_raw_usage(state, context, None);
+}
+
+/// A provider may report a billable measure such as audio duration or
+/// synthesized characters without token counts. Keep that raw observation in
+/// history while settling token quotas conservatively as unknown.
+pub(crate) fn record_request_completed_with_unknown_usage_and_raw_usage(
+    state: &AppState,
+    context: &UsageContext,
+    raw_usage: Option<serde_json::Value>,
+) {
     router_request_finished_neutral(state, context.provider_name, &context.key);
     commit_api_key_budget_unknown_with_decision(
         state,
@@ -22752,7 +25360,12 @@ pub(crate) fn record_request_completed_with_unknown_usage(
     );
     append_usage_history(
         state,
-        completed_history_without_usage(context, state.request_api_key_id.clone(), observed_at),
+        completed_history_without_usage(
+            context,
+            state.request_api_key_id.clone(),
+            observed_at,
+            raw_usage,
+        ),
     );
 }
 
@@ -22760,6 +25373,7 @@ fn completed_history_without_usage(
     context: &UsageContext,
     api_key_id: Option<String>,
     recorded_at: String,
+    raw_usage: Option<serde_json::Value>,
 ) -> usage_store::UsageHistoryEntry {
     usage_store::UsageHistoryEntry {
         recorded_at,
@@ -22787,7 +25401,9 @@ fn completed_history_without_usage(
         input_chars: context.prompt.input_chars,
         prompt_items: context.prompt.prompt_items,
         error_message: None,
-        raw_usage: Some(serde_json::json!({"usage_unavailable": true})),
+        raw_usage: Some(
+            raw_usage.unwrap_or_else(|| serde_json::json!({"usage_unavailable": true})),
+        ),
     }
 }
 
@@ -22815,6 +25431,7 @@ mod unknown_usage_history_tests {
             &context,
             Some("cap-only-key".into()),
             "2026-09-20T00:00:00Z".into(),
+            None,
         );
         assert!(entry.success && !entry.error);
         assert_eq!(entry.request_total, 1);
@@ -22827,6 +25444,33 @@ mod unknown_usage_history_tests {
             Some(serde_json::json!({"usage_unavailable": true}))
         );
         assert!(entry.error_message.is_none());
+    }
+
+    #[test]
+    fn completed_request_preserves_provider_usage_without_treating_it_as_tokens() {
+        let context = super::UsageContext {
+            provider: super::Provider::Compatible,
+            provider_name: "compatible",
+            key: "account-one".into(),
+            label: "mock".into(),
+            account_id: "account-id".into(),
+            credential_file: None,
+            model: Some("qwen-audio-3.0-asr-flash".into()),
+            request_path: "/v1/audio/transcriptions".into(),
+            prompt: super::PromptMetrics::default(),
+        };
+        let provider_usage = serde_json::json!({"duration": 61});
+        let entry = super::completed_history_without_usage(
+            &context,
+            None,
+            "2026-09-20T00:00:00Z".into(),
+            Some(provider_usage.clone()),
+        );
+
+        assert_eq!(entry.input_tokens, 0);
+        assert_eq!(entry.output_tokens, 0);
+        assert_eq!(entry.total_tokens, 0);
+        assert_eq!(entry.raw_usage, Some(provider_usage));
     }
 }
 

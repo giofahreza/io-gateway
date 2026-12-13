@@ -2066,7 +2066,7 @@ impl TuiApp {
                     preset.unwrap_or_else(|| old["service"].as_str().unwrap_or("custom"));
                 prompt_compatible_field(
                     terminal,
-                    "Provider: 1=Custom, 2=Qwen Cloud Token Plan, 3=Qwen Cloud Pay-as-you-go",
+                    "Provider: 1=Custom, 2=Qwen Cloud Token Plan, 3=Qwen Cloud Pay-as-you-go, 4=Qwen Model Studio (Audio)",
                     service_default,
                     false,
                 )?
@@ -2076,6 +2076,7 @@ impl TuiApp {
             "1" | "custom" => ("custom", "", ""),
             "2" | "qwen_token_plan" => ("qwen_token_plan", "Qwen Cloud Token Plan", "token-plan"),
             "3" | "qwen_payg" => ("qwen_payg", "Qwen Cloud Pay-as-you-go", "ap-southeast-1"),
+            "4" | "qwen_model_studio" => ("qwen_model_studio", "Qwen Model Studio", ""),
             _ => return Err("Choose a listed provider".into()),
         };
         let label_default = string_at(old, &["label"]);
@@ -2112,7 +2113,9 @@ impl TuiApp {
         };
         let base_url = prompt_compatible_field(
             terminal,
-            if early_key.is_some() && service == "qwen_payg" {
+            if service == "qwen_model_studio" {
+                "Qwen Model Studio workspace URL (workspace ID and region in the host)"
+            } else if early_key.is_some() && service == "qwen_payg" {
                 "OpenAI base URL (include /v1; Singapore by default, use your key's region)"
             } else {
                 "OpenAI base URL (include /v1 if required)"
@@ -2120,12 +2123,16 @@ impl TuiApp {
             &url_default("base_url", "compatible-mode/v1"),
             true,
         )?;
-        let anthropic_base_url = prompt_compatible_field(
-            terminal,
-            "Anthropic base URL",
-            &url_default("anthropic_base_url", "apps/anthropic"),
-            true,
-        )?;
+        let anthropic_base_url = if service == "qwen_model_studio" {
+            String::new()
+        } else {
+            prompt_compatible_field(
+                terminal,
+                "Anthropic base URL",
+                &url_default("anthropic_base_url", "apps/anthropic"),
+                true,
+            )?
+        };
         if base_url.is_empty() && anthropic_base_url.is_empty() {
             return Err("Enter at least one API base URL".into());
         }
@@ -2169,7 +2176,7 @@ impl TuiApp {
         if label.is_empty() || models.is_empty() || existing.is_none() && api_key.is_empty() {
             return Err("Name, key, and at least one model are required".into());
         }
-        let quota_action = if service != "custom" {
+        let quota_action = if matches!(service, "qwen_token_plan" | "qwen_payg") {
             let connection = &old["quota_connection"];
             let connected = connection["status"].as_str().unwrap_or("disconnected");
             let email = connection["email"].as_str().unwrap_or("");
@@ -2218,7 +2225,7 @@ impl TuiApp {
                 });
             }
             "compatible" => self.edit_compatible_account(terminal, None, None)?,
-            "qwen_cloud" | "qwen_token_plan" | "qwen_payg" => {
+            "qwen_cloud" | "qwen_token_plan" | "qwen_payg" | "qwen_model_studio" => {
                 self.edit_compatible_account(terminal, None, Some(&provider))?
             }
             "claude" => self.begin_claude_account(terminal)?,
@@ -5937,7 +5944,7 @@ fn prompt_account_provider(
 ) -> Result<String, String> {
     let value = prompt_in_terminal(
         terminal,
-        "Provider [1=Codex, 2=Antigravity, 3=Gemini, 4=Qwen Chat, 5=DeepSeek, 6=MiniMax, 7=Grok, 8=Copilot, 9=Claude, 10=GLM, 11=Compatible API, 12=Qwen Cloud]: ",
+        "Provider [1=Codex, 2=Antigravity, 3=Gemini, 4=Qwen Chat, 5=DeepSeek, 6=MiniMax, 7=Grok, 8=Copilot, 9=Claude, 10=GLM, 11=Compatible API, 12=Qwen Cloud, 13=Qwen Model Studio Audio]: ",
     )?;
     let normalized = value.trim().to_ascii_lowercase();
     let provider = match normalized.as_str() {
@@ -5955,6 +5962,7 @@ fn prompt_account_provider(
         "12" | "qwen_cloud" | "qwen-cloud" => "qwen_cloud",
         "qwen_token_plan" | "qwen-token-plan" => "qwen_token_plan",
         "qwen_payg" | "qwen-payg" => "qwen_payg",
+        "13" | "qwen_model_studio" | "qwen-model-studio" => "qwen_model_studio",
         _ => return Err("unknown provider; choose a listed number or provider name".to_string()),
     };
     Ok(provider.to_string())
