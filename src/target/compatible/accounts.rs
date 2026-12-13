@@ -317,6 +317,14 @@ pub fn model_entries(state: &crate::AppState) -> Vec<serde_json::Value> {
                         && predicate(id)
                 })
             };
+            let supports_media = |endpoint: &str| {
+                accounts.iter().any(|account| {
+                    account.enabled
+                        && account.model_studio_account_is_usable()
+                        && account.models.iter().any(|model| model == id)
+                        && supports_media_endpoint(account.service, id, endpoint)
+                })
+            };
             serde_json::json!({
                 "id":format!("cmp:{id}"),"object":"model","created":0,
                 "owned_by":"compatible","provider_prefix":"cmp","upstream_model":id,
@@ -324,9 +332,9 @@ pub fn model_entries(state: &crate::AppState) -> Vec<serde_json::Value> {
                     "audio/transcriptions": supports(is_asr_model),
                     "audio/speech": supports(is_tts_model),
                     "realtime": supports(is_realtime_model),
-                    "images/generations": false,
-                    "videos/generations": false,
-                    "videos/{task_id}": false
+                    "images/generations": supports_media("images/generations"),
+                    "videos/generations": supports_media("videos/generations"),
+                    "videos/{task_id}": supports_media("videos/{task_id}")
                 }
             })
         })
@@ -353,6 +361,18 @@ fn is_tts_model(model: &str) -> bool {
 
 fn is_realtime_model(model: &str) -> bool {
     model == "qwen-audio-3.0-realtime-plus"
+}
+
+pub fn supports_media_endpoint(service: Service, model: &str, endpoint: &str) -> bool {
+    service == Service::QwenModelStudio
+        && match endpoint {
+            "images/generations" => matches!(
+                model,
+                "qwen-image-3.0-pro" | "wan2.7-image" | "wan2.7-image-pro"
+            ),
+            "videos/generations" | "videos/{task_id}" => model == "wan3.0-video",
+            _ => false,
+        }
 }
 
 #[cfg(test)]
@@ -468,6 +488,67 @@ mod tests {
     }
 
     #[test]
+    fn ac_013_all_requested_cmp_models_have_only_their_documented_media_capabilities() {
+        let models = [
+            "auto",
+            "deepseek-v4-flash-0731",
+            "deepseek-v4-pro",
+            "deepseek-v4-pro-0813",
+            "deepseek-v4.1-flash",
+            "deepseek-v4.1-flash-1017",
+            "glm-5.2",
+            "glm-5.3",
+            "qwen-audio-3.0-asr-flash",
+            "qwen-audio-3.0-realtime-plus",
+            "qwen-audio-3.0-tts-plus",
+            "qwen-image-3.0-pro",
+            "qwen3.6-flash",
+            "qwen3.7-max",
+            "qwen3.7-plus",
+            "qwen3.8-flash",
+            "qwen3.8-max",
+            "qwen4-max",
+            "qwen4-max-preview",
+            "wan2.7-image",
+            "wan2.7-image-pro",
+            "wan3.0-video",
+        ];
+        let endpoints = [
+            "audio/transcriptions",
+            "audio/speech",
+            "realtime",
+            "images/generations",
+            "videos/generations",
+            "videos/{task_id}",
+        ];
+
+        assert_eq!(models.len(), 22);
+        for model in models {
+            for endpoint in endpoints {
+                let expected = match endpoint {
+                    "audio/transcriptions" => model == "qwen-audio-3.0-asr-flash",
+                    "audio/speech" => model == "qwen-audio-3.0-tts-plus",
+                    "realtime" => model == "qwen-audio-3.0-realtime-plus",
+                    "images/generations" => matches!(
+                        model,
+                        "qwen-image-3.0-pro" | "wan2.7-image" | "wan2.7-image-pro"
+                    ),
+                    "videos/generations" | "videos/{task_id}" => model == "wan3.0-video",
+                    _ => false,
+                };
+                let actual = if endpoint.starts_with("audio/") || endpoint == "realtime" {
+                    supports_audio_endpoint(Service::QwenModelStudio, model, endpoint)
+                } else {
+                    supports_media_endpoint(Service::QwenModelStudio, model, endpoint)
+                };
+                assert_eq!(actual, expected, "cmp:{model} on {endpoint}");
+                assert!(!supports_media_endpoint(Service::Custom, model, endpoint));
+                assert!(!supports_media_endpoint(Service::QwenPayg, model, endpoint));
+            }
+        }
+    }
+
+    #[test]
     fn ac_003_workspace_rejects_non_qwen_origins_and_allows_loopback_mocks() {
         assert_eq!(
             Service::model_studio_base_url("https://workspace-123.cn-beijing.maas.aliyuncs.com/")
@@ -517,6 +598,8 @@ mod tests {
         );
         assert_eq!(generic[0]["endpoint_support"]["audio/speech"], false);
         assert_eq!(generic[0]["endpoint_support"]["realtime"], false);
+        assert_eq!(generic[0]["endpoint_support"]["images/generations"], false);
+        assert_eq!(generic[0]["endpoint_support"]["videos/generations"], false);
 
         state
             .compatible_accounts
@@ -538,6 +621,38 @@ mod tests {
         assert_eq!(qwen[0]["endpoint_support"]["images/generations"], false);
         assert_eq!(qwen[0]["endpoint_support"]["videos/generations"], false);
         assert_eq!(qwen[0]["endpoint_support"]["videos/{task_id}"], false);
+    }
+
+    #[test]
+    fn ac_013_model_catalog_advertises_qwen_model_studio_image_and_video_routes() {
+        let state = crate::test_app_state();
+        *state.compatible_accounts.lock().unwrap() = vec![CompatibleAccount {
+            service: Service::QwenModelStudio,
+            account_id: "qwen-model-studio-media".into(),
+            label: "Qwen Model Studio media".into(),
+            api_key: "qwen-secret".into(),
+            base_url: Some("https://workspace.cn-beijing.maas.aliyuncs.com".into()),
+            models: vec![
+                "qwen-image-3.0-pro".into(),
+                "wan2.7-image".into(),
+                "wan2.7-image-pro".into(),
+                "wan3.0-video".into(),
+            ],
+            enabled: true,
+            ..Default::default()
+        }];
+
+        let models = model_entries(&state);
+        assert_eq!(models.len(), 4);
+        for model in &models[..3] {
+            assert_eq!(model["endpoint_support"]["images/generations"], true);
+            assert_eq!(model["endpoint_support"]["videos/generations"], false);
+            assert_eq!(model["endpoint_support"]["videos/{task_id}"], false);
+        }
+        assert_eq!(models[3]["id"], "cmp:wan3.0-video");
+        assert_eq!(models[3]["endpoint_support"]["images/generations"], false);
+        assert_eq!(models[3]["endpoint_support"]["videos/generations"], true);
+        assert_eq!(models[3]["endpoint_support"]["videos/{task_id}"], true);
     }
 
     #[test]

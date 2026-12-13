@@ -16,7 +16,7 @@ function ensureCompatibleModal() {
     <p id="compatibleIntro" class="muted">Connect a service that accepts OpenAI or Anthropic requests. Use its upstream model IDs here; clients select them with <code>cmp:</code>.</p>
     <form id="compatibleForm">
       <label for="compatibleService">Account type</label>
-      <select id="compatibleService"><option value="custom">Custom compatible API</option><option value="qwen_token_plan">Qwen Cloud Token Plan</option><option value="qwen_payg">Qwen Cloud Pay-as-you-go</option><option value="qwen_model_studio">Qwen Model Studio (Audio)</option></select>
+      <select id="compatibleService"><option value="custom">Custom compatible API</option><option value="qwen_token_plan">Qwen Cloud Token Plan</option><option value="qwen_payg">Qwen Cloud Pay-as-you-go</option><option value="qwen_model_studio">Qwen Model Studio</option></select>
       <div id="compatibleServiceHint" class="muted" style="margin:6px 0 12px" hidden></div>
       <label for="compatibleName">Name</label>
       <input id="compatibleName" required autocomplete="off" placeholder="e.g. Qwen Coding Plan">
@@ -105,15 +105,15 @@ function updateCompatibleService(preset) {
   const qwenCloud = ['qwen_token_plan', 'qwen_payg'].includes(service);
   const modelStudio = service === 'qwen_model_studio';
   document.getElementById('compatibleIntro').textContent = modelStudio
-    ? 'Configure a Qwen Model Studio workspace for the supported audio routes. Use the upstream model IDs below; clients select them with cmp:.'
+    ? 'Configure a Qwen Model Studio workspace for the supported audio, image, and video routes. Enter upstream model IDs below; clients select them with cmp:.'
     : 'Connect a service that accepts OpenAI or Anthropic requests. Use its upstream model IDs here; clients select them with cmp:.';
   document.getElementById('compatibleFormatGroup').hidden = modelStudio;
   document.getElementById('compatibleDiscoverGroup').hidden = modelStudio;
   document.getElementById('compatibleModelsHelp').textContent = modelStudio
-    ? 'Enter supported audio model IDs manually: qwen-audio-3.0-asr-flash, qwen-audio-3.0-tts-plus, and qwen-audio-3.0-realtime-plus.'
+    ? 'Enter supported model IDs manually: Qwen Audio ASR/TTS/realtime, qwen-image-3.0-pro, wan2.7-image, wan2.7-image-pro, or wan3.0-video.'
     : 'Separate IDs with commas or new lines, or fetch the service\'s model list.';
   document.getElementById('compatibleModels').placeholder = modelStudio
-    ? 'qwen-audio-3.0-asr-flash, qwen-audio-3.0-tts-plus, qwen-audio-3.0-realtime-plus'
+    ? 'qwen-audio-3.0-asr-flash, qwen-image-3.0-pro, wan3.0-video'
     : 'qwen3.7-plus, qwen3.6-flash';
   document.getElementById('compatibleConsoleGroup').hidden = !qwenCloud;
   const label = service === 'qwen_token_plan' ? 'Qwen Cloud Token Plan'
@@ -125,7 +125,7 @@ function updateCompatibleService(preset) {
   const hint = document.getElementById('compatibleServiceHint');
   hint.hidden = service === 'custom';
   hint.textContent = modelStudio
-    ? 'Audio routes use the configured Qwen Model Studio workspace URL and this account API key. Enter the workspace origin with its workspace ID and region, for example https://<workspace-id>.<region>.maas.aliyuncs.com.'
+    ? 'Qwen Model Studio routes use this workspace URL and API key. Enter the workspace origin with its workspace ID and region, for example https://<workspace-id>.<region>.maas.aliyuncs.com.'
     : qwenCloud ? 'Detected from your API key: sk-sp- keys are Token Plan, other keys are Pay-as-you-go. Change the account type to override.'
       + (service === 'qwen_payg' ? ' Pay-as-you-go keys only work in the region they were created in; Singapore is filled in, so edit the URLs for another region.' : '')
       : '';

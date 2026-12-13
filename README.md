@@ -26,7 +26,7 @@ Actual TUI captures with demo accounts. Click an image for full size. The normal
 ## Highlights
 
 - One API for OpenAI Responses, Chat Completions, and Anthropic Messages.
-- Ten built-in providers, plus compatible services including Qwen Coding Plan, Qwen Model Studio audio, and NVIDIA.
+- Ten built-in providers, plus compatible services including Qwen Coding Plan, Qwen Model Studio media, and NVIDIA.
 - Add, view, edit, enable, disable, and delete custom OpenAI-compatible and Anthropic-compatible APIs from the web UI or TUI.
 - Multi-account load balancing, priority routing, failover, and custom model aliases.
 - Account quotas, usage history, scoped API keys, and notifications.
@@ -53,7 +53,7 @@ Connect additional services with the **Compatible API** account type:
 | --- | --- |
 | Qwen Cloud Token Plan (tested) | OpenAI-compatible and Anthropic-compatible APIs; console credits and quota windows |
 | Qwen Cloud Pay-as-you-go | OpenAI-compatible and Anthropic-compatible APIs; console account balance and credit limit |
-| Qwen Model Studio Audio | Qwen ASR, TTS, and realtime through workspace-specific API credentials |
+| Qwen Model Studio | Qwen ASR, TTS, realtime, image generation, and video generation through workspace-specific API credentials |
 | NVIDIA (tested) | OpenAI-compatible API |
 | Custom OpenAI-Compatible API | Your base URL, API key, and Chat Completions model IDs |
 | Custom Anthropic-Compatible API | Your base URL, API key, and Messages model IDs |
@@ -62,7 +62,7 @@ Compatible accounts use `cmp:<upstream-model-id>`, for example `cmp:qwen3.7-plus
 
 Select **Qwen Cloud** in the web account menu, or option **12** in the TUI account picker, and enter your API key. Keys starting with `sk-sp-` are set up as Token Plan and other keys as Pay-as-you-go; the editor fills the matching endpoints (Singapore for Pay-as-you-go, so edit the URLs for another region). In the web UI, choose **Connect Qwen Cloud account** in the Token Plan or Pay-as-you-go add/edit window. In the TUI, choose **c** when editing a Qwen account. **Optional to show quota**: the API key works without connecting. Sign in to the account that owns the key; reconnect when the management login expires. A console Cookie remains available as an advanced alternative. Existing Qwen Cloud compatible accounts retain their IDs and `cmp:` routing. See [Qwen Cloud setup](docs/compatible-apis.md#qwen-cloud-token-plan-and-pay-as-you-go).
 
-[Compatible API setup for the web UI and TUI →](docs/compatible-apis.md) · [Qwen Model Studio Audio setup and routes →](docs/qwen-model-studio-audio.md)
+[Compatible API setup for the web UI and TUI →](docs/compatible-apis.md) · [Qwen Model Studio audio routes →](docs/qwen-model-studio-audio.md) · [Qwen Model Studio image and video routes →](docs/qwen-model-studio-media.md)
 
 ## Install
 

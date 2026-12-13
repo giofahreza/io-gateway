@@ -39,10 +39,11 @@ pub fn route_to_target(
         let target = match provider_hint.as_deref() {
             None | Some("min") | Some("minimax") => crate::source::TargetModel::MiniMax,
             Some("grk") | Some("grok") => crate::source::TargetModel::Grok,
+            Some("cmp") | Some("compatible") => crate::source::TargetModel::Compatible,
             Some(_) => {
                 return Err(RouteError {
                     status: axum::http::StatusCode::BAD_REQUEST,
-                    message: "video status provider must be grk or min",
+                    message: "video status provider must be cmp, grk, or min",
                 })
             }
         };
@@ -228,6 +229,38 @@ pub fn route_to_target(
         provider::validate_provider_prefix_in_body(&body)?;
         let target =
             provider::target_from_request_body(&body).unwrap_or(crate::source::TargetModel::Codex);
+        if target == crate::source::TargetModel::Compatible {
+            let model = serde_json::from_slice::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("model")
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(provider::explicit_provider_model)
+                })
+                .map(|(_, model)| model)
+                .ok_or(RouteError {
+                    status: axum::http::StatusCode::BAD_REQUEST,
+                    message: "Compatible media requests require an explicit cmp:model id",
+                })?;
+            if !crate::target::compatible::accounts::supports_media_endpoint(
+                crate::target::compatible::accounts::Service::QwenModelStudio,
+                &model,
+                &upstream_path,
+            ) {
+                return Err(RouteError {
+                    status: axum::http::StatusCode::BAD_REQUEST,
+                    message: "Compatible model does not support this image or video endpoint",
+                });
+            }
+            return Ok(crate::source::RoutedRequest {
+                target,
+                upstream_path,
+                upstream_query: None,
+                upstream_body: body,
+                response_mode: crate::source::ResponseMode::Passthrough,
+            });
+        }
         provider::validate_media_target(target)?;
         if target == crate::source::TargetModel::Codex {
             provider::validate_codex_model_prefix(&body)?;
@@ -1169,34 +1202,85 @@ mod tests {
     }
 
     #[test]
-    fn ac_007_compatible_models_do_not_gain_unimplemented_image_or_video_adapters() {
-        for (path, model) in [
-            ("/v1/images/generations", "cmp:qwen-audio-3.0-tts-plus"),
-            ("/v1/videos/generations", "cmp:qwen-audio-3.0-realtime-plus"),
-        ] {
-            let uri: Uri = path.parse().unwrap();
-            let body = serde_json::json!({"model":model,"prompt":"mock"});
-            let error = route_to_target(
-                path,
-                &uri,
-                &Method::POST,
-                &HeaderMap::new(),
-                Bytes::from(serde_json::to_vec(&body).unwrap()),
-            )
-            .unwrap_err();
-            assert_eq!(error.status, axum::http::StatusCode::BAD_REQUEST);
-            assert!(error.message.contains("image or video"));
+    fn ac_013_compatible_media_routes_match_all_requested_model_capabilities() {
+        let models = [
+            "auto",
+            "deepseek-v4-flash-0731",
+            "deepseek-v4-pro",
+            "deepseek-v4-pro-0813",
+            "deepseek-v4.1-flash",
+            "deepseek-v4.1-flash-1017",
+            "glm-5.2",
+            "glm-5.3",
+            "qwen-audio-3.0-asr-flash",
+            "qwen-audio-3.0-realtime-plus",
+            "qwen-audio-3.0-tts-plus",
+            "qwen-image-3.0-pro",
+            "qwen3.6-flash",
+            "qwen3.7-max",
+            "qwen3.7-plus",
+            "qwen3.8-flash",
+            "qwen3.8-max",
+            "qwen4-max",
+            "qwen4-max-preview",
+            "wan2.7-image",
+            "wan2.7-image-pro",
+            "wan3.0-video",
+        ];
+        assert_eq!(models.len(), 22);
+
+        for model in models {
+            for (path, expected) in [
+                (
+                    "/v1/images/generations",
+                    matches!(
+                        model,
+                        "qwen-image-3.0-pro" | "wan2.7-image" | "wan2.7-image-pro"
+                    ),
+                ),
+                ("/v1/videos/generations", model == "wan3.0-video"),
+            ] {
+                let uri: Uri = path.parse().unwrap();
+                let body = serde_json::json!({"model":format!("cmp:{model}"),"prompt":"mock"});
+                let routed = route_to_target(
+                    path,
+                    &uri,
+                    &Method::POST,
+                    &HeaderMap::new(),
+                    Bytes::from(serde_json::to_vec(&body).unwrap()),
+                );
+                if expected {
+                    let routed = routed.unwrap();
+                    assert_eq!(routed.target, crate::source::TargetModel::Compatible);
+                    assert_eq!(routed.upstream_path, path.trim_start_matches("/v1/"));
+                    let body: serde_json::Value =
+                        serde_json::from_slice(&routed.upstream_body).unwrap();
+                    assert_eq!(body["model"], format!("cmp:{model}"));
+                } else {
+                    let error = routed.unwrap_err();
+                    assert_eq!(error.status, axum::http::StatusCode::BAD_REQUEST);
+                    assert!(error.message.contains("does not support"));
+                }
+            }
         }
     }
 
     #[test]
-    fn ac_007_video_status_provider_hint_routes_to_grok_or_minimax() {
+    fn ac_007_and_ac_013_video_status_provider_hint_routes_to_supported_targets() {
         for (uri_text, expected) in [
             (
                 "/v1/videos/request_123?provider=grk",
                 crate::source::TargetModel::Grok,
             ),
             ("/v1/videos/task_123", crate::source::TargetModel::MiniMax),
+            (
+                "/v1/videos/task_123?provider=cmp",
+                crate::source::TargetModel::Compatible,
+            ),
+            (
+                "/v1/videos/task_123?provider=compatible",
+                crate::source::TargetModel::Compatible,
+            ),
         ] {
             let uri: Uri = uri_text.parse().unwrap();
             let routed = route_to_target(

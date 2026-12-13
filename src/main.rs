@@ -190,6 +190,8 @@ struct AppState {
     minimax_video_tasks: Arc<Mutex<HashMap<String, target::minimax::media::VideoTaskBinding>>>,
     grok_accounts: Arc<Mutex<Vec<target::grok::accounts::GrokAccount>>>,
     grok_video_tasks: Arc<Mutex<HashMap<String, target::grok::api::VideoTaskBinding>>>,
+    compatible_video_tasks:
+        Arc<Mutex<HashMap<String, target::compatible::media::VideoTaskBinding>>>,
     copilot_accounts: Arc<Mutex<Vec<target::copilot::accounts::CopilotAccount>>>,
     claude_accounts: Arc<Mutex<Vec<target::claude::accounts::ClaudeAccount>>>,
     glm_accounts: Arc<Mutex<Vec<target::glm::accounts::GlmAccount>>>,
@@ -296,6 +298,7 @@ fn test_app_state_with_auth_dir(auth_dir: Option<String>) -> AppState {
         minimax_video_tasks: Arc::new(Mutex::new(HashMap::new())),
         grok_accounts: Arc::new(Mutex::new(Vec::new())),
         grok_video_tasks: Arc::new(Mutex::new(HashMap::new())),
+        compatible_video_tasks: Arc::new(Mutex::new(HashMap::new())),
         copilot_accounts: Arc::new(Mutex::new(Vec::new())),
         claude_accounts: Arc::new(Mutex::new(Vec::new())),
         glm_accounts: Arc::new(Mutex::new(Vec::new())),
@@ -2675,6 +2678,7 @@ async fn main() {
         minimax_accounts: Arc::new(Mutex::new(minimax_accounts)),
         minimax_video_tasks: Arc::new(Mutex::new(HashMap::new())),
         grok_video_tasks: Arc::new(Mutex::new(HashMap::new())),
+        compatible_video_tasks: Arc::new(Mutex::new(HashMap::new())),
         copilot_accounts: Arc::new(Mutex::new(copilot_accounts)),
         claude_accounts: Arc::new(Mutex::new(claude_accounts)),
         glm_accounts: Arc::new(Mutex::new(glm_accounts)),
@@ -18968,6 +18972,31 @@ mod media_route_tests {
     use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
     use tower::ServiceExt;
 
+    const QWEN_CAPABILITY_MATRIX: [&str; 22] = [
+        "auto",
+        "deepseek-v4-flash-0731",
+        "deepseek-v4-pro",
+        "deepseek-v4-pro-0813",
+        "deepseek-v4.1-flash",
+        "deepseek-v4.1-flash-1017",
+        "glm-5.2",
+        "glm-5.3",
+        "qwen-audio-3.0-asr-flash",
+        "qwen-audio-3.0-realtime-plus",
+        "qwen-audio-3.0-tts-plus",
+        "qwen-image-3.0-pro",
+        "qwen3.6-flash",
+        "qwen3.7-max",
+        "qwen3.7-plus",
+        "qwen3.8-flash",
+        "qwen3.8-max",
+        "qwen4-max",
+        "qwen4-max-preview",
+        "wan2.7-image",
+        "wan2.7-image-pro",
+        "wan3.0-video",
+    ];
+
     #[derive(Clone, Debug)]
     struct CapturedHttpRequest {
         method: Method,
@@ -18975,6 +19004,7 @@ mod media_route_tests {
         query: Option<String>,
         authorization: Option<String>,
         dashscope_sse: Option<String>,
+        dashscope_async: Option<String>,
         body: Bytes,
     }
 
@@ -18998,6 +19028,7 @@ mod media_route_tests {
         headers: HeaderMap,
         body: Bytes,
     ) -> Response {
+        let payload = serde_json::from_slice::<Value>(&body).unwrap_or_default();
         capture.requests.lock().unwrap().push(CapturedHttpRequest {
             method,
             path: uri.path().to_string(),
@@ -19010,9 +19041,26 @@ mod media_route_tests {
                 .get("X-DashScope-SSE")
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_string),
+            dashscope_async: headers
+                .get("X-DashScope-Async")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string),
             body,
         });
-        let output = if uri.path().ends_with("SpeechSynthesizer") {
+        let output = if uri.path() == "/api/v1/services/aigc/video-generation/video-synthesis" {
+            json!({"output":{"task_id":"wan_task_123","task_status":"PENDING"}})
+        } else if uri.path() == "/api/v1/tasks/wan_task_123" {
+            json!({"output":{"task_id":"wan_task_123","task_status":"SUCCEEDED","video_url":"https://video.example.test/wan.mp4"}})
+        } else if uri.path().ends_with("multimodal-generation/generation")
+            && payload["model"].as_str().is_some_and(|model| {
+                matches!(
+                    model,
+                    "qwen-image-3.0-pro" | "wan2.7-image" | "wan2.7-image-pro"
+                )
+            })
+        {
+            json!({"output":{"choices":[{"message":{"content":[{"type":"image","image":"https://image.example.test/qwen.png"}]}}]},"usage":{"image_count":1}})
+        } else if uri.path().ends_with("SpeechSynthesizer") {
             json!({
                 "output":{"audio":{"data":"AQID"}},
                 "usage":{"input_tokens":2,"output_tokens":3,"total_tokens":5}
@@ -19078,6 +19126,10 @@ mod media_route_tests {
                 .get("X-DashScope-SSE")
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_string),
+            dashscope_async: headers
+                .get("X-DashScope-Async")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string),
             body,
         });
         StatusCode::NOT_FOUND.into_response()
@@ -19094,6 +19146,11 @@ mod media_route_tests {
                 "/api/v1/services/aigc/multimodal-generation/generation",
                 post(capture_http),
             )
+            .route(
+                "/api/v1/services/aigc/video-generation/video-synthesis",
+                post(capture_http),
+            )
+            .route("/api/v1/tasks/:task_id", get(capture_http))
             .route("/v1/image_generation", post(capture_http))
             .route("/v1/images/generations", post(capture_http))
             .route("/v1/videos/generations", post(capture_http))
@@ -19164,6 +19221,10 @@ mod media_route_tests {
                     "qwen-audio-3.0-tts-plus".into(),
                     "qwen-audio-3.0-asr-flash".into(),
                     "qwen-audio-3.0-realtime-plus".into(),
+                    "qwen-image-3.0-pro".into(),
+                    "wan2.7-image".into(),
+                    "wan2.7-image-pro".into(),
+                    "wan3.0-video".into(),
                 ],
                 enabled: true,
                 ..Default::default()
@@ -20003,6 +20064,323 @@ mod media_route_tests {
         }
         assert!(capture.requests.lock().unwrap().is_empty());
 
+        mock_handle.abort();
+        state.compatible_accounts.lock().unwrap().clear();
+    }
+
+    #[tokio::test]
+    async fn ac_013_v1_proxy_qwen_image_generation_maps_qwen_response_to_openai_shape() {
+        let (base_url, capture, mock_handle) = spawn_http_mock().await;
+        let state = test_app_state();
+        configure_qwen_account(&state, &base_url);
+        let app = proxy_router(state.clone());
+        let response = app
+            .clone()
+            .oneshot(authorized_request(
+                Method::POST,
+                "/v1/images/generations",
+                Body::from(
+                    r#"{"model":"cmp:qwen-image-3.0-pro","prompt":"A glass greenhouse at dawn","size":"1024x768","n":2,"seed":7}"#,
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(
+            body["data"][0]["url"],
+            "https://image.example.test/qwen.png"
+        );
+        let requests = capture.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, Method::POST);
+        assert_eq!(
+            requests[0].path,
+            "/api/v1/services/aigc/multimodal-generation/generation"
+        );
+        assert_eq!(
+            requests[0].authorization.as_deref(),
+            Some("Bearer mock-qwen-secret")
+        );
+        let payload: Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(payload["model"], "qwen-image-3.0-pro");
+        assert_eq!(
+            payload["input"]["messages"][0]["content"][0]["text"],
+            "A glass greenhouse at dawn"
+        );
+        assert_eq!(payload["parameters"]["size"], "1024*768");
+        assert_eq!(payload["parameters"]["n"], 2);
+        drop(requests);
+
+        *capture.reply.lock().unwrap() = Some(HttpMockReply {
+            status: StatusCode::OK,
+            content_type: "application/json".into(),
+            body: Bytes::from_static(
+                br#"{"output":{"choices":[{"message":{"content":[{"image":"data:image/png;base64,AQID"}]}}]}}"#,
+            ),
+        });
+        let response = app
+            .oneshot(authorized_request(
+                Method::POST,
+                "/v1/images/generations",
+                Body::from(
+                    r#"{"model":"cmp:wan2.7-image","prompt":"A red kite","response_format":"b64_json"}"#,
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(body["data"][0]["b64_json"], "AQID");
+        mock_handle.abort();
+        state.compatible_accounts.lock().unwrap().clear();
+    }
+
+    #[tokio::test]
+    async fn ac_013_v1_proxy_rejects_non_image_cmp_models_before_provider_dispatch() {
+        let (base_url, capture, mock_handle) = spawn_http_mock().await;
+        let state = test_app_state();
+        configure_qwen_account(&state, &base_url);
+        let app = proxy_router(state.clone());
+        for model in [
+            "cmp:qwen-audio-3.0-tts-plus",
+            "cmp:qwen3.8-max",
+            "cmp:wan3.0-video",
+        ] {
+            let response = app
+                .clone()
+                .oneshot(authorized_request(
+                    Method::POST,
+                    "/v1/images/generations",
+                    Body::from(format!(r#"{{"model":"{model}","prompt":"A tree"}}"#)),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{model}");
+        }
+        assert!(capture.requests.lock().unwrap().is_empty());
+        mock_handle.abort();
+        state.compatible_accounts.lock().unwrap().clear();
+    }
+
+    #[tokio::test]
+    async fn ac_013_v1_proxy_routes_all_requested_models_only_to_supported_qwen_endpoints() {
+        let (base_url, capture, mock_handle) = spawn_http_mock().await;
+        let state = test_app_state();
+        configure_qwen_account(&state, &base_url);
+        let app = proxy_router(state.clone());
+
+        for model in QWEN_CAPABILITY_MATRIX {
+            let gateway_model = format!("cmp:{model}");
+
+            let boundary = "qwen-capability-matrix";
+            let body = format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{gateway_model}\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFFmock-audio\r\n--{boundary}--\r\n"
+            );
+            let mut request =
+                authorized_request(Method::POST, "/v1/audio/transcriptions", Body::from(body));
+            request.headers_mut().insert(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}")
+                    .parse()
+                    .unwrap(),
+            );
+            let response = app.clone().oneshot(request).await.unwrap();
+            let expected = if model == "qwen-audio-3.0-asr-flash" {
+                StatusCode::OK
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            assert_eq!(response.status(), expected, "ASR model {model}");
+
+            let response = app
+                .clone()
+                .oneshot(authorized_request(
+                    Method::POST,
+                    "/v1/audio/speech",
+                    Body::from(format!(
+                        r#"{{"model":"{gateway_model}","input":"matrix test","voice":"longan"}}"#
+                    )),
+                ))
+                .await
+                .unwrap();
+            let expected = if model == "qwen-audio-3.0-tts-plus" {
+                StatusCode::OK
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            assert_eq!(response.status(), expected, "TTS model {model}");
+
+            let response = app
+                .clone()
+                .oneshot(authorized_request(
+                    Method::POST,
+                    "/v1/images/generations",
+                    Body::from(format!(
+                        r#"{{"model":"{gateway_model}","prompt":"matrix test"}}"#
+                    )),
+                ))
+                .await
+                .unwrap();
+            let expected = if matches!(
+                model,
+                "qwen-image-3.0-pro" | "wan2.7-image" | "wan2.7-image-pro"
+            ) {
+                StatusCode::OK
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            assert_eq!(response.status(), expected, "image model {model}");
+
+            let response = app
+                .clone()
+                .oneshot(authorized_request(
+                    Method::POST,
+                    "/v1/videos/generations",
+                    Body::from(format!(
+                        r#"{{"model":"{gateway_model}","prompt":"matrix test"}}"#
+                    )),
+                ))
+                .await
+                .unwrap();
+            let expected = if model == "wan3.0-video" {
+                StatusCode::OK
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            assert_eq!(response.status(), expected, "video model {model}");
+        }
+
+        let response = app
+            .oneshot(authorized_request(
+                Method::GET,
+                "/v1/videos/wan_task_123?provider=cmp",
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "video task polling");
+
+        let requests = capture.requests.lock().unwrap();
+        assert_eq!(requests.len(), 7, "only supported requests may dispatch");
+        let multimodal_models = requests
+            .iter()
+            .filter(|request| {
+                request.path == "/api/v1/services/aigc/multimodal-generation/generation"
+            })
+            .map(|request| {
+                serde_json::from_slice::<Value>(&request.body).unwrap()["model"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            multimodal_models,
+            [
+                "qwen-audio-3.0-asr-flash",
+                "qwen-image-3.0-pro",
+                "wan2.7-image",
+                "wan2.7-image-pro"
+            ]
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.path == "/api/v1/services/audio/tts/SpeechSynthesizer")
+                .count(),
+            1
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| {
+                    request.path == "/api/v1/services/aigc/video-generation/video-synthesis"
+                })
+                .count(),
+            1
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.path == "/api/v1/tasks/wan_task_123")
+                .count(),
+            1
+        );
+        mock_handle.abort();
+        state.compatible_accounts.lock().unwrap().clear();
+    }
+
+    #[tokio::test]
+    async fn ac_013_v1_proxy_qwen_video_submission_polls_using_the_bound_workspace() {
+        let (base_url, capture, mock_handle) = spawn_http_mock().await;
+        let state = test_app_state();
+        configure_qwen_account(&state, &base_url);
+        let app = proxy_router(state.clone());
+        let created = app
+            .clone()
+            .oneshot(authorized_request(
+                Method::POST,
+                "/v1/videos/generations",
+                Body::from(
+                    r#"{"model":"cmp:wan3.0-video","prompt":"A sailboat crosses a quiet lake","size":"1280x720","seconds":"12"}"#,
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::OK);
+        let created: Value =
+            serde_json::from_slice(&to_bytes(created.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(created["id"], "wan_task_123");
+        assert_eq!(created["status"], "queued");
+        assert_eq!(
+            created["status_url"],
+            "/v1/videos/wan_task_123?provider=cmp"
+        );
+
+        let status = app
+            .oneshot(authorized_request(
+                Method::GET,
+                created["status_url"].as_str().unwrap(),
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(status.status(), StatusCode::OK);
+        let status: Value =
+            serde_json::from_slice(&to_bytes(status.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(status["id"], "wan_task_123");
+        assert_eq!(status["status"], "completed");
+        assert_eq!(status["url"], "https://video.example.test/wan.mp4");
+
+        let requests = capture.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[0].path,
+            "/api/v1/services/aigc/video-generation/video-synthesis"
+        );
+        assert_eq!(requests[0].dashscope_async.as_deref(), Some("enable"));
+        let payload: Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(payload["model"], "wan3.0-video");
+        assert_eq!(
+            payload["input"]["prompt"],
+            "A sailboat crosses a quiet lake"
+        );
+        assert_eq!(payload["parameters"]["ratio"], "16:9");
+        assert_eq!(payload["parameters"]["resolution"], "720P");
+        assert_eq!(payload["parameters"]["duration"], 12);
+        assert_eq!(requests[1].method, Method::GET);
+        assert_eq!(requests[1].path, "/api/v1/tasks/wan_task_123");
+        assert!(requests.iter().all(|request| {
+            request.authorization.as_deref() == Some("Bearer mock-qwen-secret")
+        }));
+        drop(requests);
         mock_handle.abort();
         state.compatible_accounts.lock().unwrap().clear();
     }
@@ -21362,8 +21740,13 @@ mod media_route_tests {
             request
         };
 
-        for query in ["", "?model=cmp%3Aqwen-audio-3.0-tts-plus"] {
-            let error = tokio_tungstenite::connect_async(make_request(query))
+        let unsupported_queries = QWEN_CAPABILITY_MATRIX
+            .iter()
+            .copied()
+            .filter(|model| *model != "qwen-audio-3.0-realtime-plus")
+            .map(|model| format!("?model=cmp%3A{model}"));
+        for query in std::iter::once(String::new()).chain(unsupported_queries) {
+            let error = tokio_tungstenite::connect_async(make_request(&query))
                 .await
                 .unwrap_err();
             assert!(matches!(
@@ -21518,7 +21901,9 @@ async fn proxy_routed(
     // before API-key provider scope, quota preflight, and state scoping.
     if method == Method::GET && routed.target == TargetModel::MiniMax {
         if let Some(task_id) = routed.upstream_path.strip_prefix("videos/") {
-            if target::grok::api::has_video_task_binding(&state, task_id) {
+            if target::compatible::media::has_video_task_binding(&state, task_id) {
+                routed.target = TargetModel::Compatible;
+            } else if target::grok::api::has_video_task_binding(&state, task_id) {
                 routed.target = TargetModel::Grok;
             }
         }
@@ -22018,6 +22403,26 @@ async fn proxy_routed(
                     routed.upstream_body,
                 )
                 .await;
+            }
+            if routed.upstream_path == "images/generations" {
+                return target::compatible::media::image_generations(
+                    State(state),
+                    headers,
+                    routed.upstream_body,
+                )
+                .await;
+            }
+            if routed.upstream_path == "videos/generations" {
+                return target::compatible::media::video_generations(
+                    State(state),
+                    headers,
+                    routed.upstream_body,
+                )
+                .await;
+            }
+            if let Some(task_id) = routed.upstream_path.strip_prefix("videos/") {
+                return target::compatible::media::video_status(State(state), headers, task_id)
+                    .await;
             }
             return target::compatible::api::dispatch(
                 state,

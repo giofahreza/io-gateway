@@ -2066,7 +2066,7 @@ impl TuiApp {
                     preset.unwrap_or_else(|| old["service"].as_str().unwrap_or("custom"));
                 prompt_compatible_field(
                     terminal,
-                    "Provider: 1=Custom, 2=Qwen Cloud Token Plan, 3=Qwen Cloud Pay-as-you-go, 4=Qwen Model Studio (Audio)",
+                    "Provider: 1=Custom, 2=Qwen Cloud Token Plan, 3=Qwen Cloud Pay-as-you-go, 4=Qwen Model Studio",
                     service_default,
                     false,
                 )?
@@ -5944,7 +5944,7 @@ fn prompt_account_provider(
 ) -> Result<String, String> {
     let value = prompt_in_terminal(
         terminal,
-        "Provider [1=Codex, 2=Antigravity, 3=Gemini, 4=Qwen Chat, 5=DeepSeek, 6=MiniMax, 7=Grok, 8=Copilot, 9=Claude, 10=GLM, 11=Compatible API, 12=Qwen Cloud, 13=Qwen Model Studio Audio]: ",
+        "Provider [1=Codex, 2=Antigravity, 3=Gemini, 4=Qwen Chat, 5=DeepSeek, 6=MiniMax, 7=Grok, 8=Copilot, 9=Claude, 10=GLM, 11=Compatible API, 12=Qwen Cloud, 13=Qwen Model Studio]: ",
     )?;
     let normalized = value.trim().to_ascii_lowercase();
     let provider = match normalized.as_str() {

@@ -142,7 +142,7 @@ pub async fn dispatch(
     if accounts.is_empty() {
         crate::release_api_key_budget_before_dispatch(&state);
         let message = if super::accounts::has_qwen_model_studio_account(&state, model) {
-            "Qwen Model Studio Compatible accounts support Qwen Audio endpoints only"
+            "Qwen Model Studio Compatible accounts do not support generic chat endpoints"
         } else {
             "No enabled compatible account offers this model"
         };

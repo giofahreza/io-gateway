@@ -4,7 +4,7 @@ IO Gateway supports Qwen Model Studio audio through an explicitly configured **C
 
 ## Configure an account
 
-In the web dashboard, choose **Add account → Compatible API → Qwen Model Studio (Audio)**. Enter a name, the workspace origin, the Model Studio API key, and the upstream model IDs. The workspace origin must include the workspace ID and region in its host, for example:
+In the web dashboard, choose **Add account → Compatible API → Qwen Model Studio**. Enter a name, the workspace origin, the Model Studio API key, and the upstream model IDs. The workspace origin must include the workspace ID and region in its host, for example:
 
 ```text
 https://<workspace-id>.cn-beijing.maas.aliyuncs.com
@@ -20,7 +20,7 @@ qwen-audio-3.0-realtime-plus
 
 Model Studio model discovery is not offered in this editor; enter the IDs manually. The API key is stored with the account and is never returned in account details.
 
-In the TUI, choose **13 / Qwen Model Studio Audio** when adding an account, or select **4 / Qwen Model Studio (Audio)** in the Compatible account editor. Enter the same workspace origin and upstream model IDs. The account can also be created or edited through the Compatible account management API.
+In the TUI, choose **13 / Qwen Model Studio** when adding an account, or select **4 / Qwen Model Studio** in the Compatible account editor. Enter the same workspace origin and upstream model IDs. The account can also be created or edited through the Compatible account management API.
 
 ## Supported models and routes
 
