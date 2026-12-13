@@ -81,7 +81,7 @@
             <div class="docs-nav-group docs-journey-nav">
               <p class="docs-toc-label docs-journey-label"><span>02</span>Connect capacity</p>
 
-              <a href="/docs/provider-accounts/" data-title="Provider accounts" data-category="How-to guides" data-summary="Add, enable, refresh, re-auth, and test upstream provider accounts." data-keywords="provider accounts codex gemini claude qwen glm grok copilot oauth api key auth_dir disable refresh reauth" aria-current="page" class="is-active">
+              <a href="/docs/provider-accounts/" data-title="Provider accounts" data-category="How-to guides" data-summary="Add, enable, refresh, re-auth, and test upstream provider accounts." data-keywords="provider accounts codex gemini claude qwen qwen model studio audio asr tts realtime compatible cmp glm grok copilot oauth api key auth_dir disable refresh reauth" aria-current="page" class="is-active">
                 <span>Provider accounts</span>
                 <small>Add, enable, refresh, re-auth, and test upstream provider accounts.</small>
               </a>
@@ -170,7 +170,7 @@
           <div class="docs-heading">
             <p class="eyebrow">How-to guides</p>
             <h1>Provider accounts</h1>
-            <dl class="docs-meta"><div><dt>Use when</dt><dd>Upstream account management</dd></div><div><dt>Storage</dt><dd><code>auths/</code></dd></div><div><dt>Updated</dt><dd>September 4, 2026</dd></div></dl>
+            <dl class="docs-meta"><div><dt>Use when</dt><dd>Upstream account management</dd></div><div><dt>Storage</dt><dd><code>auths/</code></dd></div><div><dt>Updated</dt><dd>December 13, 2026</dd></div></dl>
           </div>
 
       <p class="docs-lead">Provider accounts are the upstream identities IO Gateway uses when routing model requests. Add at least one healthy account before exposing an API key to clients.</p>
@@ -193,6 +193,25 @@
         <li><span>3</span><div><strong>Test the account.</strong><p>Run a short Test API prompt to prove the account can serve traffic.</p></div></li>
         <li><span>4</span><div><strong>Watch state changes.</strong><p>Disabled, failed, cooling-down, and quota-exhausted accounts are skipped by routing.</p></div></li>
       </ol>
+      <h2>Configure Qwen Model Studio audio</h2>
+      <p>Qwen ASR, TTS, and realtime use a <strong>Compatible API</strong> account with the service set to <strong>Qwen Model Studio (Audio)</strong>. In the dashboard choose <strong>Add account → Compatible API → Qwen Model Studio (Audio)</strong>; in the TUI choose <strong>13 / Qwen Model Studio Audio</strong> or option <strong>4</strong> in the Compatible account editor. Enter the Model Studio API key and workspace origin using the documented HTTPS host pattern <code>https://{workspaceId}.{region}.maas.aliyuncs.com</code>. Other hosts are rejected before the gateway sends this account key.</p>
+      <p>Add the upstream model IDs without a <code>cmp:</code> prefix to the account. Clients use the <code>cmp:</code> prefix to select this Compatible account:</p>
+      <div class="docs-table-wrap"><table class="docs-table"><thead><tr><th>Model</th><th>Gateway endpoint</th></tr></thead><tbody>
+        <tr><td><code>qwen-audio-3.0-asr-flash</code></td><td><code>POST /v1/audio/transcriptions</code></td></tr>
+        <tr><td><code>qwen-audio-3.0-tts-plus</code></td><td><code>POST /v1/audio/speech</code></td></tr>
+        <tr><td><code>qwen-audio-3.0-realtime-plus</code></td><td><code>GET /v1/realtime?model=cmp:qwen-audio-3.0-realtime-plus</code> (WebSocket)</td></tr>
+      </tbody></table></div>
+      <p>ASR supports <code>json</code>, <code>text</code>, <code>verbose_json</code>, <code>srt</code>, and <code>vtt</code>. For timestamped <code>verbose_json</code>, repeat <code>timestamp_granularities[]</code> with <code>segment</code> and/or <code>word</code>; segment timestamps are returned by default. Word timestamps retain Qwen punctuation and convert millisecond offsets to seconds.</p>
+      <p>The model catalog includes endpoint capability flags. A model's presence alone does not mean every route supports it. Read the <a class="docs-inline-link" href="https://github.com/giofahreza/io-gateway/blob/master/docs/qwen-model-studio-audio.md">Qwen Model Studio Audio guide</a> for request examples, account requirements, streaming, usage limits, and provider references.</p>
+      <h2>Image and video generation</h2>
+      <p>Image and video routes are provider-specific and require an explicit <code>grk:</code> or <code>min:</code> model prefix. The model catalog's <code>endpoint_support</code> flags show which models have an implemented adapter; listing a model alone does not grant media support.</p>
+      <div class="docs-table-wrap"><table class="docs-table"><thead><tr><th>Gateway route</th><th>Supported models</th><th>Result</th></tr></thead><tbody>
+        <tr><td><code>POST /v1/images/generations</code></td><td><code>grk:grok-imagine-image-2.0</code>; MiniMax <code>image-01</code>, <code>image-01-live</code>, <code>MiniMax-H3-Image</code>, <code>MiniMax-H3-Image-Highspeed</code></td><td>JSON images; MiniMax H3 image models also support SSE.</td></tr>
+        <tr><td><code>POST /v1/videos/generations</code></td><td><code>grk:grok-imagine-video-1.5</code>, <code>grk:grok-imagine-video-1.5-lite</code>; MiniMax H3 V2 and retained legacy video models</td><td>Asynchronous task with a status URL.</td></tr>
+        <tr><td><code>GET /v1/videos/{task_id}</code></td><td>MiniMax by default; Grok with <code>?provider=grk</code> or <code>?provider=grok</code></td><td>Normalized task state and output URL after completion.</td></tr>
+      </tbody></table></div>
+      <p>MiniMax H3 V2 tasks return the output URL in the task result. Retained legacy video models return a <code>file_id</code>; the gateway retrieves its temporary download URL, which MiniMax says is valid for one hour. Grok task status URLs include <code>?provider=grk</code>. See the <a class="docs-inline-link" href="https://github.com/giofahreza/io-gateway/blob/master/docs/minimax-api.md">MiniMax API and media guide</a> and the <a class="docs-inline-link" href="https://github.com/giofahreza/io-gateway/blob/master/docs/provider-endpoint-support.md">provider endpoint support matrix</a>.</p>
+      <p>The retired OpenAI Videos API paths <code>POST /v1/videos</code> and <code>GET /v1/videos/{id}/content</code> are not implemented. OpenAI's <a class="docs-inline-link" href="https://developers.openai.com/api/docs/deprecations#past-deprecations">deprecations page</a> records the September 24, 2026 shutdown and no one-to-one replacement.</p>
       <h2>Account operations</h2>
       <div class="docs-table-wrap"><table class="docs-table"><thead><tr><th>Operation</th><th>Use when</th></tr></thead><tbody>
         <tr><td>Disable</td><td>Remove an account from routing without deleting its credential.</td></tr>
@@ -208,6 +227,7 @@
             <h2 id="continue-the-route">Continue the route</h2>
             <ul class="docs-link-list">
               <li><a href="/docs/dashboard/">Dashboard</a> - Use the operator dashboard for accounts, testing, custom models, keys, and history.</li>
+<li><a href="/docs/routing-and-models/">Routing and models</a> - Understand gateway endpoints, model prefixes, custom aliases, failover, and routing rules.</li>
 <li><a href="/docs/priority-routing/">Priority routing</a> - Prioritize one or more provider accounts so they are used first until unavailable or fully drained.</li>
 <li><a href="/docs/usage-and-quota/">Usage and quota</a> - Read usage history, context-token charts, account health, provider quota, and useful admin endpoints.</li>
 <li><a href="/docs/codex-reset-credit-automation/">Codex reset-credit automation</a> - Safely preserve an expiring Codex reset credit through a managed local App Server profile when an account limit is reached.</li>

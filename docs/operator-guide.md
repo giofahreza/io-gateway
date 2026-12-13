@@ -583,12 +583,20 @@ All client requests use `Authorization: Bearer <IO_GATEWAY_KEY>`.
 | `GET /v1/models` | Unified model catalog filtered to the caller's permitted provider/account routes |
 | `POST /v1/responses` | OpenAI Responses API (primary endpoint) |
 | `POST /v1/chat/completions` | OpenAI Chat Completions API |
+| `POST /v1/audio/transcriptions` | Qwen Model Studio ASR through an explicitly configured `cmp:` account |
+| `POST /v1/audio/speech` | Qwen Model Studio TTS through an explicitly configured `cmp:` account |
+| `GET /v1/realtime` | Authenticated Qwen Model Studio WebSocket through an explicitly configured `cmp:` account |
+| `POST /v1/images/generations` | Provider-specific image generation where an adapter exists |
+| `POST /v1/videos/generations` | Provider-specific video generation where an adapter exists |
+| `GET /v1/videos/{task_id}` | Provider-specific task polling where an adapter exists |
 | `POST /claude/v1/messages` | Anthropic Messages API |
 | `POST /claude/messages` | Anthropic Messages API (alternate path) |
 | `GET /codex/models` | Codex-path model catalog |
 | `POST /codex/responses` | Codex-path Responses API |
 
 Bare OpenAI-compatible paths such as `/responses`, `/chat/completions`, and `/models` remain available for backward compatibility. They use the same V1 routing and `apis.v1` model-name override scope as the corresponding `/v1/*` routes.
+
+Audio support is limited to the exact Qwen Model Studio model families and is described by the `endpoint_support` metadata on compatible model entries. Model catalog presence is not a guarantee that every route is supported. See [Qwen Model Studio Audio](qwen-model-studio-audio.md) for account setup and ASR, TTS, realtime, accounting, and URL behavior. The OpenAI Videos API paths `POST /v1/videos` and `GET /v1/videos/{id}/content` are absent because OpenAI documents that API as shut down on September 24, 2026 with no one-to-one replacement; gateway `/v1/videos/generations` and task polling remain provider-specific routes.
 
 Model pickers can request `GET /codex/models?view=discovery` for a compact
 `{"models":[...]}` response containing only `id` (when present), `slug`,
@@ -1105,20 +1113,40 @@ curl http://127.0.0.1:8319/v1/responses \
 
 #### Image and video generation
 
-The OpenAI-style media routes select MiniMax from the model prefix and retain
-the provider's native request semantics:
+The provider-specific media routes require an explicit `min:` or `grk:` model
+prefix. Model catalog entries expose per-model `endpoint_support` flags; a
+listed model does not imply support on every route.
 
-| Gateway route | MiniMax models | Result |
+| Gateway route | Models | Result |
 |---|---|---|
-| `POST /v1/images/generations` | `min:image-01`, `min:image-01-live` | Synchronous image response with `data[].url` or `data[].b64_json` |
-| `POST /v1/videos/generations` | `min:MiniMax-H3`, `min:MiniMax-H3-Max`, or legacy Hailuo models | Async task response with `id` and `status_url` |
-| `GET /v1/videos/{task_id}` | N/A | Normalized task state and `url` after completion |
+| `POST /v1/images/generations` | `grk:grok-imagine-image-2.0`; MiniMax `image-01`, `image-01-live`, `MiniMax-H3-Image`, `MiniMax-H3-Image-Highspeed` | JSON image response; MiniMax H3 image models also support SSE with `stream: true` |
+| `POST /v1/videos/generations` | `grk:grok-imagine-video-1.5`, `grk:grok-imagine-video-1.5-lite`; MiniMax H3 V2 and retained legacy video models | Async task response with `id` and `status_url` |
+| `GET /v1/videos/{task_id}` | MiniMax by default; Grok when `?provider=grk` or `?provider=grok` is supplied | Normalized task state and `url` after completion |
 
 `image-01-live` supports the provider's `subject_reference` array for
-character-reference image generation. H3/H3 Max use MiniMax's V2 video API and
-require Pay-as-you-go access: H3 supports 768P/2K and reference media, while
-H3 Max is the faster 480P/768P text or first/last-frame variant. The gateway
-also supports the legacy V1 Hailuo models (`MiniMax-Hailuo-2.3`,
+character-reference image generation. MiniMax H3 image models use
+`POST /v1/images/generations` and support the H3 API's documented size,
+aspect-ratio, area, output-format, and optional streaming fields. Grok image
+generation currently accepts only `grok-imagine-image-2.0`.
+
+MiniMax H3 V2 video models require Pay-as-you-go access. The current variants
+are `MiniMax-H3`, `MiniMax-H3-Highspeed`, `MiniMax-H3-Lite`,
+`MiniMax-H3-Max`, `MiniMax-H3-Max-Turbo`, `MiniMax-H3-MG`, and `MiniMax-H3-NC`.
+They accept durations of 4–15 seconds, except the Max and Max-Turbo variants,
+which accept 5–15 seconds. H3 supports 480P/768P/2K, H3-MG supports 768P/2K,
+and the other variants support 480P/768P. Lite and NC require a concrete ratio
+for reference-to-video requests; image-to-video uses `adaptive`. `generate_audio`
+is optional, and `extra.prompt_expansion_mode` is available only on the two Max
+variants. See MiniMax's [H3 image API](https://platform.minimax.io/docs/api-reference/image-generation-h3-generations.md)
+and [H3 video API](https://platform.minimax.io/docs/api-reference/video-generation-v2-create.md)
+for the current provider fields and limits.
+
+Grok image/video generation follows xAI's [image and video API guide](https://docs.x.ai/docs/guides/image-generation).
+Only `grok-imagine-video-1.5` and `grok-imagine-video-1.5-lite` are accepted
+for video. Grok task status URLs include `?provider=grk`; video polling uses
+`GET /v1/videos/{task_id}` and returns the generated video URL when complete.
+
+The gateway also supports the legacy V1 Hailuo models (`MiniMax-Hailuo-2.3`,
 `MiniMax-Hailuo-2.3-Fast`, `MiniMax-Hailuo-02`, `T2V-01*`, `I2V-01*`, and
 `S2V-01`) for accounts that retain that entitlement.
 
@@ -1141,7 +1169,6 @@ curl -sS http://127.0.0.1:8319/v1/images/generations \
   }' | jq
 
 # Submit a legacy Hailuo video task, then poll until status is completed or failed.
-# Use min:MiniMax-H3 with duration 4-15 and resolution 768P/2K on a Pay-as-you-go key.
 task_id=$(curl -sS http://127.0.0.1:8319/v1/videos/generations \
   -H "Authorization: Bearer $IO_GATEWAY_KEY" \
   -H "Content-Type: application/json" \

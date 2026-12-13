@@ -86,3 +86,9 @@ Existing console Cookies still work. The web editor's **Advanced: console cookie
 Credit details appear on web account cards, TUI account details, and animated account bubbles when **all quota limits** is enabled (`a`). Quota reads use management information queries and, for Token Plan, exchange the management token for a quota-access token as the official CLI does. Results are cached for 60 seconds. They do not issue inference probes, purchases, renewals or resets. The current quota reader supports the international Qwen Cloud Individual plan and account billing; Team pools and Alibaba Cloud Model Studio/DashScope billing are separate services.
 
 The console endpoints are private provider APIs and may change. Endpoint and plan behavior are described in Qwen Cloud's [Token Plan documentation](https://docs.qwencloud.com/token-plan/personal/token-plan-personal-overview) and [CLI authentication documentation](https://docs.qwencloud.com/api-reference/preparation/cli).
+
+## Qwen Model Studio Audio
+
+Qwen Model Studio is a separate Compatible account type for the three implemented Qwen Audio 3.0 endpoints. In the web dashboard choose **Qwen Model Studio (Audio)**; in the TUI choose **13 / Qwen Model Studio Audio**. Configure the workspace origin, API key, and upstream model IDs manually. Use the `cmp:` prefix in client requests. This account type does not provide generic Chat Completions or Anthropic Messages support, and model listing does not imply support on every route.
+
+See [Qwen Model Studio Audio](qwen-model-studio-audio.md) for workspace setup, ASR/TTS/realtime request behavior, endpoint capability metadata, API-key accounting, URL safety, and official Alibaba API references.

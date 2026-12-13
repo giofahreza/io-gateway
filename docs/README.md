@@ -14,5 +14,6 @@ Runtime docs are also exposed by the app:
 - Swagger UI: `/docs/`
 - OpenAPI JSON: `/api-docs/openapi.json`
 
-- [Compatible APIs](compatible-apis.md) — add and manage services that accept OpenAI Chat Completions or Anthropic Messages.
-- [Provider endpoint support](provider-endpoint-support.md) — see which gateway adapters support Responses, Chat Completions, Anthropic Messages, and media routes.
+- [Compatible APIs](compatible-apis.md) — add and manage OpenAI-compatible and Anthropic-compatible services, plus Qwen Model Studio audio accounts.
+- [Qwen Model Studio Audio](qwen-model-studio-audio.md) — configure a workspace and use Qwen ASR, TTS, and realtime routes through `cmp:`.
+- [Provider endpoint support](provider-endpoint-support.md) — see which gateway adapters support Responses, Chat Completions, Anthropic Messages, audio, image, and video routes.

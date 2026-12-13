@@ -103,10 +103,12 @@
       "type": "How-to guide",
       "summary": "Add, enable, refresh, re-auth, and test upstream provider accounts.",
       "href": "/docs/provider-accounts/",
-      "keywords": "provider accounts codex gemini claude qwen glm grok copilot oauth api key auth_dir disable refresh reauth",
+      "keywords": "provider accounts codex gemini claude qwen qwen model studio audio asr tts realtime compatible cmp glm grok copilot oauth api key auth_dir disable refresh reauth",
       "headings": [
         "Before you start",
         "Add or maintain an account",
+        "Configure Qwen Model Studio audio",
+        "Image and video generation",
         "Account operations",
         "Verify routing"
       ],
