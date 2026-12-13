@@ -132,7 +132,6 @@ fn ensure_store_and_stream(headers: &HeaderMap, body: Bytes) -> Bytes {
     };
     if let serde_json::Value::Object(map) = &mut value {
         map.insert("store".to_string(), serde_json::Value::Bool(false));
-        map.insert("stream".to_string(), serde_json::Value::Bool(true));
         if let Ok(out) = serde_json::to_vec(&value) {
             return Bytes::from(out);
         }
