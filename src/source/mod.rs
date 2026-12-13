@@ -294,23 +294,26 @@ pub(crate) fn strip_prefix_path(path: &str, prefix: &str) -> String {
 }
 
 pub(crate) fn wants_stream(headers: &HeaderMap, body: &Bytes) -> bool {
-    if let Some(accept) = headers.get("accept").and_then(|v| v.to_str().ok()) {
-        if accept.to_ascii_lowercase().contains("text/event-stream") {
-            return true;
-        }
-    }
     if let Some(ct) = headers.get("content-type").and_then(|v| v.to_str().ok()) {
-        if !ct.to_ascii_lowercase().contains("application/json") {
-            return false;
+        if ct.to_ascii_lowercase().contains("application/json") {
+            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) {
+                if let Some(stream) = value.get("stream") {
+                    // The Responses request field controls the response
+                    // format when supplied. In particular, Accept:
+                    // text/event-stream must not override stream:false.
+                    return stream.as_bool().unwrap_or(false);
+                }
+            }
         }
-    } else {
-        return false;
     }
-    let value: serde_json::Value = match serde_json::from_slice(body) {
-        Ok(v) => v,
-        Err(_) => return false,
-    };
-    matches!(value.get("stream"), Some(serde_json::Value::Bool(true)))
+
+    // Keep Accept negotiation for callers that omit `stream` (and for
+    // non-JSON request bodies, such as multipart endpoints).
+    headers
+        .get("accept")
+        .and_then(|value| value.to_str().ok())
+        .map(|accept| accept.to_ascii_lowercase().contains("text/event-stream"))
+        .unwrap_or(false)
 }
 
 #[cfg(test)]

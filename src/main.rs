@@ -27152,6 +27152,7 @@ async fn dispatch_codex_custom_target(
     body: Bytes,
     response_mode: ResponseMode,
 ) -> axum::response::Response {
+    let body = source::v1::codex::convert_openai_compat_body_to_codex(&headers, body);
     let upstream =
         target::codex::gateway::build_upstream_url(&state.cfg.upstream_base, upstream_path, None);
     let token_candidates = candidate_tokens_with_reservation(&state, true);
