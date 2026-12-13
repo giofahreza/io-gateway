@@ -1976,7 +1976,19 @@ fn speech_binary_response(
 }
 
 fn validated_audio_url(value: &str) -> Result<reqwest::Url, &'static str> {
-    let url = reqwest::Url::parse(value).map_err(|_| "Qwen returned an invalid audio URL")?;
+    let mut url = reqwest::Url::parse(value).map_err(|_| "Qwen returned an invalid audio URL")?;
+    // Qwen Token Plan currently returns temporary audio links with the HTTP
+    // scheme, while the same signed link is served over HTTPS. Upgrade only
+    // default-port HTTP URLs so the signed query is never sent in cleartext.
+    if url.scheme() == "http" {
+        if url.port().is_some_and(|port| port != 80) {
+            return Err("Qwen returned an unsafe audio URL");
+        }
+        url.set_scheme("https")
+            .map_err(|_| "Qwen returned an unsafe audio URL")?;
+        url.set_port(None)
+            .map_err(|_| "Qwen returned an unsafe audio URL")?;
+    }
     let host = url.host_str().unwrap_or_default();
     let private_ip = parse_ip_host(host).is_some_and(|address| !is_public_unicast_ip(address));
     if url.scheme() != "https"
@@ -2604,8 +2616,11 @@ mod tests {
         let current =
             reqwest::Url::parse("https://temporary-audio.example.net/result.wav").unwrap();
         assert!(validate_audio_redirect(&current, "https://cdn.example.net/result.wav").is_ok());
+        let upgraded =
+            validate_audio_redirect(&current, "http://public.example.net/audio.wav").unwrap();
+        assert_eq!(upgraded.as_str(), "https://public.example.net/audio.wav");
         for location in [
-            "http://public.example.net/audio.wav",
+            "http://public.example.net:8080/audio.wav",
             "https://127.0.0.1/audio.wav",
             "https://[::1]/audio.wav",
             "https://user:pass@cdn.example.net/audio.wav",
