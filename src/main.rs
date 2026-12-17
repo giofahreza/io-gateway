@@ -22598,6 +22598,13 @@ async fn proxy_routed(
                         .await
                         .into_response()
                 }
+                "images/generations" => target::antigravity::api::image_generations(
+                    State(state),
+                    headers,
+                    routed.upstream_body,
+                )
+                .await
+                .into_response(),
                 _ => {
                     target::antigravity::api::responses(State(state), headers, routed.upstream_body)
                         .await
@@ -32475,7 +32482,41 @@ pub(crate) fn record_antigravity_error(
     context: &UsageContext,
     message: impl Into<String>,
 ) {
-    record_request_error(state, context, message);
+    let message = message.into();
+    let affects_account_health = antigravity_error_affects_account_health(&message);
+    record_request_error_with_health(state, context, message, affects_account_health);
+}
+
+fn antigravity_error_affects_account_health(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    if !message.contains("resource_exhausted") {
+        return true;
+    }
+
+    // Cloud Code also uses a bare RESOURCE_EXHAUSTED response for rejected
+    // request content. Only cool the account when the response carries
+    // account-wide quota or retry evidence.
+    let has_account_quota_evidence = [
+        "quotareset",
+        "quota_failure",
+        "quotafailure",
+        "quota_limit",
+        "quotalimit",
+        "retrydelay",
+        "retry-after",
+        "retry after",
+        "resets in",
+        "reset_at",
+        "individual quota",
+        "quota reached",
+        "quota exceeded",
+        "usage limit",
+        "limit exceeded",
+    ]
+    .iter()
+    .any(|marker| message.contains(marker));
+
+    has_account_quota_evidence
 }
 
 pub(crate) fn record_antigravity_success(
@@ -33120,13 +33161,13 @@ mod codex_provider_model_tests {
 #[cfg(test)]
 mod account_selection_tests {
     use super::{
-        account_runtime_status, api_key_account_prompt_limit_allows,
-        api_key_account_prompt_limit_blocked, api_key_prompt_limit_violation,
-        api_key_rule_allows_account, apply_router_failure, codex_error_affects_account_health,
-        codex_error_status_from_message, codex_token_matches_account,
-        codex_token_matches_api_key_account, parse_retry_after_seconds,
-        select_ordered_account_indices_with_priority, AccountRuntimeState, AccountRuntimeStatus,
-        AccountSelectionScore,
+        account_runtime_status, antigravity_error_affects_account_health,
+        api_key_account_prompt_limit_allows, api_key_account_prompt_limit_blocked,
+        api_key_prompt_limit_violation, api_key_rule_allows_account, apply_router_failure,
+        codex_error_affects_account_health, codex_error_status_from_message,
+        codex_token_matches_account, codex_token_matches_api_key_account,
+        parse_retry_after_seconds, select_ordered_account_indices_with_priority,
+        AccountRuntimeState, AccountRuntimeStatus, AccountSelectionScore,
     };
     use crate::api_keys::{
         ApiKeyAccess, ApiKeyAccountLimit, ApiKeyAccountScope, ApiKeyProviderAccess,
@@ -33686,6 +33727,18 @@ mod account_selection_tests {
         apply_router_failure(&mut runtime, body, now);
         let cooldown = runtime.cooldown_until.expect("quota cooldown must be set");
         assert!(cooldown > now + Duration::from_secs(60));
+    }
+
+    #[test]
+    fn antigravity_bare_resource_exhausted_does_not_cool_account() {
+        let bare = "generateContent returned 429 Too Many Requests: {\"error\":{\"status\":\"RESOURCE_EXHAUSTED\",\"message\":\"Resource has been exhausted (e.g. check quota).\"}}";
+        let quota = "generateContent returned 429: {\"error\":{\"status\":\"RESOURCE_EXHAUSTED\",\"message\":\"Individual quota reached. Resets in 1h56m\",\"details\":[{\"quotaResetTimeStamp\":\"2026-12-15T00:00:00Z\"}]}}";
+
+        assert!(!antigravity_error_affects_account_health(bare));
+        assert!(antigravity_error_affects_account_health(quota));
+        assert!(antigravity_error_affects_account_health(
+            "Antigravity returned 401"
+        ));
     }
 
     #[test]

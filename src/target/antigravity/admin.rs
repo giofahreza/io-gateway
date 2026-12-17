@@ -145,9 +145,17 @@ pub async fn login_submit(
         }
     };
 
-    let project_id = super::auth::discover_project_id(&state.client, &token_resp.access_token)
-        .await
-        .unwrap_or(None);
+    let project_id =
+        match super::auth::discover_project_id(&state.client, &token_resp.access_token).await {
+            Ok(project_id) => project_id,
+            Err(err) => {
+                return axum::Json(serde_json::json!({
+                    "ok": false,
+                    "message": format!("Antigravity account setup failed: {}", err)
+                }))
+                .into_response()
+            }
+        };
     match super::auth::save_auth(&state, &email, &token_resp, project_id) {
         Ok(saved_path) => axum::Json(serde_json::json!({
             "ok": true,

@@ -191,15 +191,7 @@ async fn fetch_tier_info(
     access_token: &str,
     _project_id: Option<&str>,
 ) -> Result<TierInfo, String> {
-    let body = json!({
-        "metadata": {
-            "ideType": "IDE_UNSPECIFIED",
-            "platform": "PLATFORM_UNSPECIFIED",
-            "pluginType": "GEMINI"
-        }
-    });
-    let value =
-        post_antigravity_json(client, access_token, "v1internal:loadCodeAssist", &body).await?;
+    let value = super::auth::load_code_assist(client, access_token).await?;
     let current = value
         .get("currentTier")
         .and_then(|v| v.as_object())
@@ -387,14 +379,6 @@ async fn post_antigravity_json(
             .header("Content-Type", "application/json")
             .header("Accept", "application/json")
             .header("User-Agent", super::auth::antigravity_user_agent())
-            .header(
-                "X-Goog-Api-Client",
-                "google-cloud-sdk vscode_cloudshelleditor/0.1",
-            )
-            .header(
-                "Client-Metadata",
-                r#"{"ideType":"IDE_UNSPECIFIED","platform":"PLATFORM_UNSPECIFIED","pluginType":"GEMINI"}"#,
-            )
             .body(body.to_string())
             .timeout(Duration::from_secs(30))
             .send()

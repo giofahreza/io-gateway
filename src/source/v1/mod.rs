@@ -261,7 +261,7 @@ pub fn route_to_target(
                 response_mode: crate::source::ResponseMode::Passthrough,
             });
         }
-        provider::validate_media_target(target)?;
+        provider::validate_media_target(target, &upstream_path)?;
         if target == crate::source::TargetModel::Codex {
             provider::validate_codex_model_prefix(&body)?;
         }
@@ -1138,6 +1138,34 @@ mod tests {
         .unwrap();
         assert_eq!(status.target, crate::source::TargetModel::MiniMax);
         assert_eq!(status.upstream_path, "videos/task_123");
+    }
+
+    #[test]
+    fn ac_008_route_to_target_routes_antigravity_image_generations_but_not_video_generation() {
+        let image_uri: Uri = "/v1/images/generations".parse().unwrap();
+        let image = route_to_target(
+            "/v1/images/generations",
+            &image_uri,
+            &Method::POST,
+            &HeaderMap::new(),
+            Bytes::from_static(br#"{"model":"agw:gemini-nano-banana-3","prompt":"a red fox"}"#),
+        )
+        .unwrap();
+        assert_eq!(image.target, crate::source::TargetModel::Antigravity);
+        assert_eq!(image.upstream_path, "images/generations");
+        let image_body: serde_json::Value = serde_json::from_slice(&image.upstream_body).unwrap();
+        assert_eq!(image_body["model"], "gemini-nano-banana-3");
+
+        let video_uri: Uri = "/v1/videos/generations".parse().unwrap();
+        let video = route_to_target(
+            "/v1/videos/generations",
+            &video_uri,
+            &Method::POST,
+            &HeaderMap::new(),
+            Bytes::from_static(br#"{"model":"agw:gemini-nano-banana-3","prompt":"a red fox"}"#),
+        )
+        .unwrap_err();
+        assert_eq!(video.status, axum::http::StatusCode::BAD_REQUEST);
     }
 
     #[test]

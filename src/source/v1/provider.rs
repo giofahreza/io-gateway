@@ -67,8 +67,10 @@ pub fn validate_responses_compact_target(target: TargetModel) -> Result<(), Rout
     })
 }
 
-pub fn validate_media_target(target: TargetModel) -> Result<(), RouteError> {
-    if matches!(target, TargetModel::Grok | TargetModel::MiniMax) {
+pub fn validate_media_target(target: TargetModel, path: &str) -> Result<(), RouteError> {
+    if matches!(target, TargetModel::Grok | TargetModel::MiniMax)
+        || (target == TargetModel::Antigravity && path == "images/generations")
+    {
         return Ok(());
     }
     Err(RouteError {

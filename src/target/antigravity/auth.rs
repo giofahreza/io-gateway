@@ -10,12 +10,12 @@ use super::super::oauth::{provider_config, OAuthProvider};
 use super::accounts::AntigravityAccount;
 
 const GOOGLE_USER_INFO_URL: &str = "https://www.googleapis.com/oauth2/v1/userinfo";
-const USER_AGENT_VERSION: &str = "antigravity/1.11.5";
+// Match the static Antigravity Hub identity used by 9Router. Cloud Code checks
+// this client fingerprint independently of the server's actual OS/architecture.
+const ANTIGRAVITY_USER_AGENT: &str = "antigravity/hub/2.33.0 darwin/arm64";
+const ANTIGRAVITY_PROJECT_ENDPOINT: &str = "https://cloudcode-pa.googleapis.com";
 
-pub const ANTIGRAVITY_ENDPOINTS: &[&str] = &[
-    "https://daily-cloudcode-pa.sandbox.googleapis.com",
-    "https://cloudcode-pa.googleapis.com",
-];
+pub const ANTIGRAVITY_ENDPOINTS: &[&str] = &["https://daily-cloudcode-pa.googleapis.com"];
 
 #[derive(Clone)]
 pub struct PendingOAuth {
@@ -204,71 +204,174 @@ pub async fn get_user_email(
 pub async fn discover_project_id(
     client: &reqwest::Client,
     access_token: &str,
-) -> Result<Option<String>, String> {
-    for endpoint in ANTIGRAVITY_ENDPOINTS {
-        let resp = client
-            .post(format!("{}/v1internal:loadCodeAssist", endpoint))
-            .header("Authorization", format!("Bearer {}", access_token))
-            .header("Content-Type", "application/json")
-            .header("User-Agent", antigravity_user_agent())
-            .header(
-                "X-Goog-Api-Client",
-                "google-cloud-sdk vscode_cloudshelleditor/0.1",
-            )
-            .header(
-                "Client-Metadata",
-                r#"{"ideType":"IDE_UNSPECIFIED","platform":"PLATFORM_UNSPECIFIED","pluginType":"GEMINI"}"#,
-            )
-            .body(
-                serde_json::json!({
-                    "metadata": {
-                        "ideType": "IDE_UNSPECIFIED",
-                        "platform": "PLATFORM_UNSPECIFIED",
-                        "pluginType": "GEMINI"
-                    }
-                })
-                .to_string(),
-            )
+) -> Result<String, String> {
+    discover_project_id_from(client, access_token, ANTIGRAVITY_PROJECT_ENDPOINT).await
+}
+
+async fn discover_project_id_from(
+    client: &reqwest::Client,
+    access_token: &str,
+    endpoint: &str,
+) -> Result<String, String> {
+    let onboard_url = format!("{}/v1internal:onboardUser", endpoint);
+    let mut tier_id = "legacy-tier".to_string();
+    let mut load_error = String::new();
+
+    match load_code_assist_from(client, access_token, endpoint).await {
+        Ok(value) => {
+            if let Some(project_id) = project_id_from_load_response(&value) {
+                return Ok(project_id);
+            }
+            tier_id = default_tier_id(&value).unwrap_or(tier_id);
+        }
+        Err(err) => load_error = err,
+    }
+
+    let onboard_body = serde_json::json!({
+        "tier_id": tier_id,
+        "metadata": antigravity_metadata(),
+    });
+    let mut onboard_error = "onboardUser did not return a project".to_string();
+    for attempt in 0..5 {
+        let response = project_request(client, &onboard_url, access_token)
+            .json(&onboard_body)
             .timeout(Duration::from_secs(30))
             .send()
             .await;
-
-        let Ok(resp) = resp else {
-            continue;
-        };
-        if !resp.status().is_success() {
-            continue;
+        match response {
+            Ok(resp) if resp.status().is_success() => {
+                match resp.json::<serde_json::Value>().await {
+                    Ok(value) if value.get("done").and_then(|v| v.as_bool()) == Some(true) => {
+                        return project_id_from_onboard_response(&value).ok_or_else(|| {
+                            "onboardUser completed without returning a Cloud Code project ID"
+                                .to_string()
+                        });
+                    }
+                    Ok(_) => {
+                        onboard_error = "onboardUser operation is still in progress".to_string();
+                    }
+                    Err(err) => {
+                        onboard_error = format!("could not parse onboardUser response: {err}")
+                    }
+                }
+            }
+            Ok(resp) => {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                onboard_error = format!("onboardUser returned {status}: {body}");
+            }
+            Err(err) => onboard_error = format!("onboardUser request failed: {err}"),
         }
-        let value: serde_json::Value = match resp.json().await {
-            Ok(value) => value,
-            Err(_) => continue,
-        };
-        if let Some(project) = value
-            .get("cloudaicompanionProject")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-        {
-            return Ok(Some(project));
-        }
-        if let Some(project) = value
-            .get("cloudaicompanionProject")
-            .and_then(|v| v.get("id"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-        {
-            return Ok(Some(project));
+        if attempt < 4 {
+            tokio::time::sleep(Duration::from_secs(2)).await;
         }
     }
 
-    Ok(None)
+    Err(format!(
+        "could not resolve a Cloud Code project (loadCodeAssist: {}; onboardUser: {})",
+        if load_error.is_empty() {
+            "no project was assigned".to_string()
+        } else {
+            load_error
+        },
+        onboard_error
+    ))
+}
+
+pub(crate) async fn load_code_assist(
+    client: &reqwest::Client,
+    access_token: &str,
+) -> Result<serde_json::Value, String> {
+    load_code_assist_from(client, access_token, ANTIGRAVITY_PROJECT_ENDPOINT).await
+}
+
+async fn load_code_assist_from(
+    client: &reqwest::Client,
+    access_token: &str,
+    endpoint: &str,
+) -> Result<serde_json::Value, String> {
+    let url = format!("{}/v1internal:loadCodeAssist", endpoint);
+    let resp = project_request(client, &url, access_token)
+        .json(&serde_json::json!({ "metadata": antigravity_metadata() }))
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(|err| format!("loadCodeAssist request failed: {err}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!("loadCodeAssist returned {status}: {body}"));
+    }
+    resp.json::<serde_json::Value>()
+        .await
+        .map_err(|err| format!("could not parse loadCodeAssist response: {err}"))
+}
+
+fn project_request(
+    client: &reqwest::Client,
+    url: &str,
+    access_token: &str,
+) -> reqwest::RequestBuilder {
+    client
+        .post(url)
+        .bearer_auth(access_token)
+        .header("User-Agent", antigravity_user_agent())
+}
+
+fn project_id_from_load_response(value: &serde_json::Value) -> Option<String> {
+    project_id_from_value(value.get("cloudaicompanionProject")?)
+}
+
+fn project_id_from_onboard_response(value: &serde_json::Value) -> Option<String> {
+    project_id_from_value(value.pointer("/response/cloudaicompanionProject")?)
+}
+
+fn project_id_from_value(value: &serde_json::Value) -> Option<String> {
+    let project_id = value
+        .as_str()
+        .or_else(|| value.get("id").and_then(|id| id.as_str()))?
+        .trim();
+    (!project_id.is_empty()).then(|| project_id.to_string())
+}
+
+fn default_tier_id(value: &serde_json::Value) -> Option<String> {
+    value
+        .get("allowedTiers")?
+        .as_array()?
+        .iter()
+        .find(|tier| tier.get("isDefault").and_then(|v| v.as_bool()) == Some(true))?
+        .get("id")?
+        .as_str()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+}
+
+fn antigravity_metadata() -> serde_json::Value {
+    let platform = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "x86_64") => 1,
+        ("macos", "aarch64") => 2,
+        ("linux", "x86_64") => 3,
+        ("linux", "aarch64") => 4,
+        ("windows", "x86_64") => 5,
+        _ => 0,
+    };
+    serde_json::json!({
+        "ideType": 9,
+        "platform": platform,
+        "pluginType": 2
+    })
 }
 
 pub fn save_auth(
     state: &crate::AppState,
     email: &str,
     token_resp: &TokenResponse,
-    project_id: Option<String>,
+    project_id: String,
 ) -> Result<String, String> {
+    if project_id.trim().is_empty() {
+        return Err("a Cloud Code project ID is required for Antigravity".to_string());
+    }
     let refresh_token = token_resp
         .refresh_token
         .clone()
@@ -295,7 +398,7 @@ pub fn save_auth(
         "refresh_token": refresh_token,
         "access_token": token_resp.access_token,
         "access_token_expires_at": expires_at.to_rfc3339(),
-        "project_id": project_id,
+        "project_id": project_id.trim(),
         "last_refresh": Utc::now().to_rfc3339()
     });
     atomic_write_json(&path, &out)?;
@@ -337,6 +440,100 @@ pub async fn ensure_access_token(
     let refreshed = refresh_access_token(&state.client, &current.refresh_token).await?;
     persist_refreshed_account(state, &current, &refreshed)?;
     Ok(refreshed.access_token)
+}
+
+pub async fn ensure_project_id(
+    state: &crate::AppState,
+    account: &AntigravityAccount,
+    access_token: &str,
+) -> Result<String, String> {
+    ensure_project_id_from(state, account, access_token, ANTIGRAVITY_PROJECT_ENDPOINT).await
+}
+
+async fn ensure_project_id_from(
+    state: &crate::AppState,
+    account: &AntigravityAccount,
+    access_token: &str,
+    endpoint: &str,
+) -> Result<String, String> {
+    let account_key = account
+        .file_name
+        .as_deref()
+        .unwrap_or(account.label.as_str());
+    let refresh_lock = crate::account_refresh_lock(state, "antigravity", account_key);
+    let _guard = refresh_lock.lock().await;
+    let current = state
+        .agw_accounts
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|candidate| account_matches(candidate, account))
+        .cloned()
+        .unwrap_or_else(|| account.clone());
+
+    if let Some(project_id) = current
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|project_id| !project_id.is_empty())
+    {
+        return Ok(project_id.to_string());
+    }
+
+    let project_id = discover_project_id_from(&state.client, access_token, endpoint).await?;
+    persist_project_id(state, &current, &project_id)?;
+    Ok(project_id)
+}
+
+fn account_matches(candidate: &AntigravityAccount, account: &AntigravityAccount) -> bool {
+    if let Some(file_name) = account.file_name.as_deref() {
+        candidate.file_name.as_deref() == Some(file_name)
+    } else {
+        candidate.email == account.email
+    }
+}
+
+fn persist_project_id(
+    state: &crate::AppState,
+    account: &AntigravityAccount,
+    project_id: &str,
+) -> Result<(), String> {
+    let project_id = project_id.trim();
+    if project_id.is_empty() {
+        return Err("Antigravity project discovery returned an empty project ID".to_string());
+    }
+
+    if let Some(file_name) = account.file_name.as_deref() {
+        let auth_dir = state
+            .cfg
+            .auth_dir
+            .clone()
+            .unwrap_or_else(|| "/root/dev/yow/io-gateway/auths".to_string());
+        let path = std::path::Path::new(&auth_dir).join(file_name);
+        let data = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+        let mut value: serde_json::Value =
+            serde_json::from_str(&data).map_err(|e| e.to_string())?;
+        let object = value
+            .as_object_mut()
+            .ok_or_else(|| "Antigravity account file is not a JSON object".to_string())?;
+        if object.get("type").and_then(|v| v.as_str()) != Some("antigravity") {
+            return Err("Antigravity account file has an unexpected provider type".to_string());
+        }
+        object.insert(
+            "project_id".to_string(),
+            serde_json::Value::String(project_id.to_string()),
+        );
+        atomic_write_json_value(&path, &value)?;
+    }
+
+    let mut accounts = state.agw_accounts.lock().unwrap();
+    if let Some(current) = accounts
+        .iter_mut()
+        .find(|candidate| account_matches(candidate, account))
+    {
+        current.project_id = Some(project_id.to_string());
+    }
+    Ok(())
 }
 
 fn persist_refreshed_account(
@@ -409,12 +606,7 @@ fn atomic_write_json_value(
 }
 
 pub fn antigravity_user_agent() -> String {
-    format!(
-        "{} {}/{}",
-        USER_AGENT_VERSION,
-        std::env::consts::OS,
-        std::env::consts::ARCH
-    )
+    ANTIGRAVITY_USER_AGENT.to_string()
 }
 
 fn parse_rfc3339(value: &str) -> Option<chrono::DateTime<Utc>> {
@@ -442,4 +634,190 @@ fn required_config(value: &Option<String>, field_name: &str) -> Result<String, S
         .filter(|value| !value.is_empty())
         .map(|value| value.to_string())
         .ok_or_else(|| format!("{} is required for Antigravity OAuth", field_name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{routing::post, Router};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn project_discovery_uses_antigravity_metadata_and_polls_onboarding() {
+        let captured = Arc::new(Mutex::new(Vec::<(
+            String,
+            axum::http::HeaderMap,
+            serde_json::Value,
+        )>::new()));
+        let captured_requests = captured.clone();
+        let onboard_calls = Arc::new(AtomicUsize::new(0));
+        let onboard_call_count = onboard_calls.clone();
+        let router = Router::new().route(
+            "/:endpoint",
+            post(
+                move |axum::extract::Path(endpoint): axum::extract::Path<String>,
+                      headers: axum::http::HeaderMap,
+                      axum::Json(body): axum::Json<serde_json::Value>| {
+                    let captured = captured_requests.clone();
+                    let calls = onboard_call_count.clone();
+                    async move {
+                        if endpoint == "v1internal:loadCodeAssist" {
+                            captured
+                                .lock()
+                                .unwrap()
+                                .push(("load".to_string(), headers, body));
+                            axum::Json(serde_json::json!({
+                                "allowedTiers": [{"id":"free-tier","isDefault":true}]
+                            }))
+                        } else {
+                            captured
+                                .lock()
+                                .unwrap()
+                                .push(("onboard".to_string(), headers, body));
+                            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                                axum::Json(
+                                    serde_json::json!({"done":false,"name":"operations/test"}),
+                                )
+                            } else {
+                                axum::Json(serde_json::json!({
+                                    "done":true,
+                                    "response":{"cloudaicompanionProject":{"id":"real-project"}}
+                                }))
+                            }
+                        }
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let project_id =
+            discover_project_id_from(&reqwest::Client::new(), "mock-access-token", &endpoint)
+                .await
+                .unwrap();
+
+        assert_eq!(project_id, "real-project");
+        assert_eq!(onboard_calls.load(Ordering::SeqCst), 2);
+        let captured = captured.lock().unwrap();
+        assert_eq!(captured.len(), 3);
+        assert_eq!(captured[0].0, "load");
+        assert_eq!(captured[0].2["metadata"], antigravity_metadata());
+        assert_eq!(captured[1].2["tier_id"], "free-tier");
+        assert_eq!(captured[1].2["metadata"], antigravity_metadata());
+        for (_, headers, _) in captured.iter() {
+            assert_eq!(
+                headers
+                    .get("user-agent")
+                    .and_then(|value| value.to_str().ok()),
+                Some(antigravity_user_agent().as_str())
+            );
+            assert_eq!(
+                headers
+                    .get("content-type")
+                    .and_then(|value| value.to_str().ok()),
+                Some("application/json")
+            );
+            assert!(headers.get("client-metadata").is_none());
+            assert!(headers.get("x-goog-api-client").is_none());
+        }
+        drop(captured);
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn existing_accounts_without_project_are_repaired_and_persisted_once() {
+        let directory =
+            std::env::temp_dir().join(format!("io-gateway-antigravity-project-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let file_name = "antigravity-test-example.test.json";
+        std::fs::write(
+            directory.join(file_name),
+            serde_json::json!({
+                "type":"antigravity",
+                "email":"test@example.test",
+                "label":"test@example.test",
+                "refresh_token":"mock-refresh-token",
+                "project_id":null
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let request_count = requests.clone();
+        let router = Router::new().route(
+            "/v1internal:loadCodeAssist",
+            post(move || {
+                let requests = request_count.clone();
+                async move {
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(serde_json::json!({
+                        "cloudaicompanionProject":{"id":"repaired-project"}
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let state =
+            crate::test_app_state_with_auth_dir(Some(directory.to_string_lossy().to_string()));
+        let account = AntigravityAccount {
+            email: "test@example.test".to_string(),
+            label: "test@example.test".to_string(),
+            refresh_token: "mock-refresh-token".to_string(),
+            file_name: Some(file_name.to_string()),
+            enabled: true,
+            ..Default::default()
+        };
+        state.agw_accounts.lock().unwrap().push(account.clone());
+
+        let first = ensure_project_id_from(&state, &account, "mock-access-token", &endpoint)
+            .await
+            .unwrap();
+        let second = ensure_project_id_from(&state, &account, "mock-access-token", &endpoint)
+            .await
+            .unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(directory.join(file_name)).unwrap()).unwrap();
+
+        assert_eq!(first, "repaired-project");
+        assert_eq!(second, "repaired-project");
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        assert_eq!(saved["project_id"], "repaired-project");
+        assert_eq!(
+            state.agw_accounts.lock().unwrap()[0].project_id.as_deref(),
+            Some("repaired-project")
+        );
+
+        server.abort();
+        let _ = server.await;
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn antigravity_metadata_uses_known_enum_values() {
+        let metadata = antigravity_metadata();
+        assert_eq!(metadata["ideType"], 9);
+        assert_eq!(metadata["pluginType"], 2);
+        assert!(metadata["platform"]
+            .as_i64()
+            .is_some_and(|platform| (1..=5).contains(&platform)));
+        assert_eq!(
+            ANTIGRAVITY_ENDPOINTS,
+            &["https://daily-cloudcode-pa.googleapis.com"]
+        );
+        assert_eq!(
+            antigravity_user_agent(),
+            "antigravity/hub/2.33.0 darwin/arm64"
+        );
+    }
 }
