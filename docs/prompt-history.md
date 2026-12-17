@@ -5,9 +5,11 @@
 The account-filter mismatch was reproduced manually and traced to the way prompt
 records and route attempts are stored and queried. The chosen behavior is now
 implemented: account, provider, and model filters match successful attempts,
-consistent with Context Usage. Regression tests cover failover, repeated
-attempts on one route, and preexisting records with unknown outcomes. The
-remaining cases are a manual QA checklist.
+consistent with Context Usage. Prompt capture now keeps only the latest user
+turn from a conversation transcript, and older multi-text records are marked
+and displayed as legacy captures. Regression tests cover failover, repeated
+attempts on one route, transcript extraction, and legacy rows. Remaining cases
+are a manual QA checklist.
 
 ## Observed behavior
 
@@ -84,6 +86,29 @@ successful route from a failed attempt when returning route context.
   [`src/main.rs`](../src/main.rs#L11615) and renders the route outcome in
   [`src/main.rs`](../src/main.rs#L11631).
 
+## Duplicate transcript text
+
+The screenshots show a single timestamped request displaying several numbered
+user texts that are separate earlier turns. The cause was in capture, not the
+timestamp or filter query: Codex-style Responses requests include the ongoing
+conversation in their `input` array, while the extractor walked every user
+message and stored all of them on each incoming request. The dashboard then
+rendered every stored string. Later requests therefore repeated earlier user
+turns inside their own history entries.
+
+Capture now keeps the last user turn for Chat Completions messages, Responses
+input arrays, and Google contents. It preserves all recognized text segments
+inside that last turn. A transcript ending in an assistant or tool continuation
+does not create another prompt record. Each incoming request still has its own
+record, so identical prompts submitted twice remain two entries.
+
+Existing database rows do not contain message-boundary metadata, so their exact
+current turn cannot be reconstructed reliably. A schema migration marks these
+rows as legacy. The dashboard shows their last captured text segment first,
+labels the recovery limit, and keeps every stored segment under an expandable
+“Show complete saved capture” section. New rows carry a marker stating that
+only the latest user turn was captured and render normally.
+
 ## Confirmed filter contract
 
 The user chose **successful attempts only** for account, provider, and model
@@ -155,10 +180,13 @@ remain manual QA checks.
 | 23 | Load page one, close the modal, change filters, and reopen it. | The new query starts without `before_id`, clears prior rows, and uses the new filter set. |
 | 24 | Query immediately after a request, after the persistence flush, and after gateway restart. | Prompt and route contexts become visible after persistence, survive restart, and do not become permanently detached or missing. Check both the prompt and context tables' eventual state. |
 | 25 | Prune by retention age and maximum entry count after recording multi-route prompts. | Removed prompt rows are absent, retained prompts remain, and contexts orphaned by pruning are removed. |
-| 26 | Submit supported message/input forms for Chat Completions, Responses, and Google contents, each with recognizable user text. | Only documented user-text positions are extracted and displayed; multiple user text segments remain in order. |
+| 26 | Submit a multi-turn Chat Completions, Responses, or Google transcript whose final turn is a user message with multiple text segments. | Earlier turns are not repeated; all recognized text segments from the latest user turn remain in order. **Automated:** covered for all three protocols. |
 | 27 | Include system/developer text, tool calls/results, schemas, media payload metadata, and a request with no recognized user text. | Non-user fields are not stored as prompt text; a request with no extractable user text does not create an empty prompt-history row. |
 | 28 | Submit empty text, text at the 64 KiB storage limit, oversized text, and multibyte UTF-8 at the truncation boundary. | Empty strings are skipped; stored text respects the byte cap without splitting a UTF-8 character; `truncated` is set only when content was cut. |
 | 29 | Call the endpoint with malformed filter JSON/pairs, blank or oversized values, more than 100 filter values, invalid `before_id`, disabled/unconfigured admin auth, and a missing/invalid session when auth is configured. | Invalid inputs return HTTP 400 (including `before_id <= 0`); disabled or unconfigured admin auth returns HTTP 403, while a missing/invalid session under configured auth returns HTTP 401. No request should return partial or cross-filtered data. |
+| 30 | Send a Responses transcript ending in a function call/output continuation without a new user turn. | No second Prompt History row is recorded for the carried-forward user text. **Automated and local gateway/manual UI executed.** |
+| 31 | Submit identical prompt text in two separate requests. | Both requests remain separate entries. **Automated and local gateway/manual UI executed.** |
+| 32 | Open an old database containing a multi-text record written before turn boundaries were stored. | Migration marks the row as legacy. The last captured segment is shown first with a recovery note, and the complete original capture remains expandable. **Automated migration and local dashboard UI executed.** |
 
 ## Test evidence and limits
 
@@ -172,8 +200,19 @@ remain manual QA checks.
   authenticated Prompt History endpoint excluded it for failed Account A,
   included it for successful Account B, and included it unfiltered. The modal
   displayed both route outcome labels.
-- **Automated:** `cargo test --locked --bin io-gateway` passed all 837 tests,
-  including the three Prompt History regression tests. `cargo fmt --check`
+- **Executed after turn-capture fix through a local gateway and mock upstream:**
+  a transcript with old and current user turns returned HTTP 200 and appeared as
+  only the current turn; a tool continuation also returned HTTP 200 but created
+  no prompt row; two identical prompt requests appeared as two separate rows.
+  The dashboard GET returned 200, displayed three matching records, and showed
+  no browser console errors. An unauthenticated history request returned 401.
+- **Executed legacy display check:** an isolated pre-fix gateway wrote a
+  multi-turn row into the test database. After upgrading, the dashboard showed
+  the last segment first and exposed all original segments in the collapsed
+  details. The local database query confirmed the legacy marker is false and
+  new records are marked true.
+- **Automated:** `cargo test --locked --bin io-gateway` passed all 844 tests,
+  including the seven new Prompt History regression tests. `cargo fmt --check`
   passed.
 - **Not manually rechecked after the fix:** a fresh upstream failover through
   routing and usage persistence. The original Playwright reproduction remains

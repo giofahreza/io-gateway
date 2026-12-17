@@ -4421,6 +4421,9 @@ async fn dashboard() -> impl IntoResponse {
         font: inherit;
         line-height: 1.5;
       }
+      .prompt-history-legacy-note { margin: 10px 0 0; color: var(--muted); font-size: 12px; line-height: 1.45; }
+      .prompt-history-legacy-details { margin-top: 10px; color: var(--muted); font-size: 12px; }
+      .prompt-history-legacy-details summary { cursor: pointer; }
       #promptHistoryStatus:empty { display: none; }
       .chart-legend {
         display: flex;
@@ -11520,16 +11523,37 @@ async fn dashboard() -> impl IntoResponse {
         }
         article.appendChild(metadata);
 
-        (Array.isArray(record.user_texts) ? record.user_texts : []).forEach(function(text, index) {
+        const userTexts = Array.isArray(record.user_texts) ? record.user_texts : [];
+        const appendPromptText = function(parent, text, labelText) {
           const label = document.createElement('div');
           label.className = 'prompt-history-text-label';
-          label.textContent = record.user_texts.length > 1 ? 'User text ' + (index + 1) : 'User text';
-          article.appendChild(label);
+          label.textContent = labelText;
+          parent.appendChild(label);
           const body = document.createElement('pre');
           body.className = 'prompt-history-text';
           body.textContent = String(text);
-          article.appendChild(body);
-        });
+          parent.appendChild(body);
+        };
+        if (record.latest_user_turn_only === false && userTexts.length > 1) {
+          const note = document.createElement('p');
+          note.className = 'prompt-history-legacy-note';
+          note.textContent = 'This older record saved all user text in the request without turn boundaries. The last segment is shown first; expand to see the complete saved capture.';
+          article.appendChild(note);
+          appendPromptText(article, userTexts[userTexts.length - 1], 'Last captured text segment');
+          const details = document.createElement('details');
+          details.className = 'prompt-history-legacy-details';
+          const summary = document.createElement('summary');
+          summary.textContent = 'Show complete saved capture (' + userTexts.length + ' text segments)';
+          details.appendChild(summary);
+          userTexts.forEach(function(text, index) {
+            appendPromptText(details, text, 'Captured text ' + (index + 1));
+          });
+          article.appendChild(details);
+        } else {
+          userTexts.forEach(function(text, index) {
+            appendPromptText(article, text, userTexts.length > 1 ? 'User text ' + (index + 1) : 'User text');
+          });
+        }
         if (record.truncated) {
           const note = document.createElement('p');
           note.className = 'muted';

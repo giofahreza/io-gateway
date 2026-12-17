@@ -53,6 +53,7 @@ pub(crate) struct StoredUserPromptHistoryEntry {
     pub model: Option<String>,
     pub user_texts: Vec<String>,
     pub truncated: bool,
+    pub latest_user_turn_only: bool,
     pub contexts: Vec<StoredUserPromptContext>,
 }
 
@@ -179,6 +180,12 @@ impl UserTextCollector {
         }
     }
 
+    fn reset(&mut self) {
+        self.texts.clear();
+        self.stored_bytes = 0;
+        self.truncated = false;
+    }
+
     fn finish(self) -> (Vec<String>, bool) {
         (self.texts, self.truncated)
     }
@@ -200,8 +207,8 @@ pub(crate) fn append_batch(
             .prepare_cached(
                 "INSERT OR IGNORE INTO user_prompt_history (
                     request_id, recorded_at, api_key_id, request_path, model,
-                    user_texts, truncated
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    user_texts, truncated, latest_user_turn_only
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1)",
             )
             .map_err(|err| err.to_string())?;
         for entry in entries {
@@ -305,7 +312,7 @@ pub(crate) fn load(
     values.push(rusqlite::types::Value::Integer(limit as i64 + 1));
     let sql = format!(
         "SELECT p.id, p.request_id, p.recorded_at, p.api_key_id, p.request_path, p.model,
-                p.user_texts, p.truncated
+                p.user_texts, p.truncated, p.latest_user_turn_only
          FROM user_prompt_history p
          WHERE {}
          ORDER BY p.id DESC
@@ -335,6 +342,7 @@ pub(crate) fn load(
                 model: row.get(5)?,
                 user_texts,
                 truncated: row.get(7)?,
+                latest_user_turn_only: row.get(8)?,
                 contexts: Vec::new(),
             })
         })
@@ -480,19 +488,39 @@ pub(crate) fn prune(
 }
 
 fn extract_messages(messages: &[Value], output: &mut UserTextCollector) {
+    let mut latest_turn_is_user = false;
     for message in messages {
         let role = message.get("role").and_then(Value::as_str);
         // A few supported adapters default an omitted message role to user.
         if role.is_none_or(|role| role.trim().eq_ignore_ascii_case("user")) {
+            output.reset();
             extract_text_content(message.get("content"), false, output);
+            latest_turn_is_user = true;
+        } else if role.is_some_and(|role| {
+            !matches!(
+                role.trim().to_ascii_lowercase().as_str(),
+                "system" | "developer"
+            )
+        }) {
+            // A transcript that ends with an assistant or tool message is a
+            // continuation request, not a newly submitted user prompt.
+            latest_turn_is_user = false;
         }
+    }
+    if !latest_turn_is_user {
+        output.reset();
     }
 }
 
 fn extract_responses_input(items: &[Value], output: &mut UserTextCollector) {
+    let mut latest_turn_is_user = false;
     for item in items {
         if let Some(text) = item.as_str() {
+            if !latest_turn_is_user {
+                output.reset();
+            }
             output.push(text);
+            latest_turn_is_user = true;
             continue;
         }
         let Some(object) = item.as_object() else {
@@ -505,9 +533,13 @@ fn extract_responses_input(items: &[Value], output: &mut UserTextCollector) {
             .trim()
             .to_ascii_lowercase();
         if item_type == "input_text" {
+            if !latest_turn_is_user {
+                output.reset();
+            }
             if let Some(text) = object.get("text").and_then(Value::as_str) {
                 output.push(text);
             }
+            latest_turn_is_user = true;
             continue;
         }
         // In the recognized Responses input shape, adapters default a
@@ -515,23 +547,50 @@ fn extract_responses_input(items: &[Value], output: &mut UserTextCollector) {
         let role = object.get("role").and_then(Value::as_str);
         let is_user = role.is_none_or(|role| role.trim().eq_ignore_ascii_case("user"));
         if is_user && (item_type.is_empty() || item_type == "message") {
+            output.reset();
             extract_text_content(object.get("content"), false, output);
+            latest_turn_is_user = true;
+        } else if role.is_some_and(|role| {
+            !matches!(
+                role.trim().to_ascii_lowercase().as_str(),
+                "system" | "developer"
+            )
+        }) || matches!(
+            item_type.as_str(),
+            "function_call"
+                | "function_call_output"
+                | "tool_call"
+                | "tool_result"
+                | "reasoning"
+                | "compaction"
+        ) {
+            latest_turn_is_user = false;
         }
+    }
+    if !latest_turn_is_user {
+        output.reset();
     }
 }
 
 fn extract_google_contents(contents: &[Value], output: &mut UserTextCollector) {
+    let mut latest_turn_is_user = false;
     for content in contents {
         let Some(object) = content.as_object() else {
             continue;
         };
         let role = object.get("role").and_then(Value::as_str);
         // The native Google protocol treats an omitted role as user input.
-        if role.is_some_and(|role| !role.trim().eq_ignore_ascii_case("user")) {
-            continue;
+        if role.is_none_or(|role| role.trim().eq_ignore_ascii_case("user")) {
+            output.reset();
+            let parts = object.get("parts").or_else(|| object.get("content"));
+            extract_text_content(parts, true, output);
+            latest_turn_is_user = true;
+        } else {
+            latest_turn_is_user = false;
         }
-        let parts = object.get("parts").or_else(|| object.get("content"));
-        extract_text_content(parts, true, output);
+    }
+    if !latest_turn_is_user {
+        output.reset();
     }
 }
 
@@ -627,7 +686,9 @@ fn open_connection(cfg: &crate::Config) -> Result<Connection, String> {
                 request_path TEXT NOT NULL,
                 model TEXT,
                 user_texts TEXT NOT NULL,
-                truncated INTEGER NOT NULL
+                truncated INTEGER NOT NULL,
+                latest_user_turn_only INTEGER NOT NULL DEFAULT 0
+                    CHECK(latest_user_turn_only IN (0, 1))
              );
              CREATE INDEX IF NOT EXISTS idx_user_prompt_history_key_id
                 ON user_prompt_history(api_key_id, id DESC);
@@ -647,6 +708,7 @@ fn open_connection(cfg: &crate::Config) -> Result<Connection, String> {
         )
         .map_err(|err| err.to_string())?;
     ensure_context_outcome_column(&mut connection)?;
+    ensure_latest_user_turn_column(&mut connection)?;
     ensure_private_sqlite_files(cfg)?;
     Ok(connection)
 }
@@ -684,6 +746,46 @@ fn context_outcome_column_exists(connection: &Connection) -> Result<bool, String
         .map_err(|err| err.to_string())?;
     for column in columns {
         if column.map_err(|err| err.to_string())? == "successful_attempt_recorded" {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn ensure_latest_user_turn_column(connection: &mut Connection) -> Result<(), String> {
+    if latest_user_turn_column_exists(connection)? {
+        return Ok(());
+    }
+
+    // Existing prompt records flattened every user turn into one list. Mark
+    // those rows as legacy instead of presenting them as exact current turns.
+    // The immediate transaction prevents concurrent starts racing this DDL.
+    let transaction = connection
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|err| format!("failed to start prompt-turn schema migration: {err}"))?;
+    if !latest_user_turn_column_exists(&transaction)? {
+        transaction
+            .execute_batch(
+                "ALTER TABLE user_prompt_history
+                 ADD COLUMN latest_user_turn_only INTEGER NOT NULL DEFAULT 0
+                 CHECK(latest_user_turn_only IN (0, 1))",
+            )
+            .map_err(|err| format!("failed to add latest-user-turn marker: {err}"))?;
+    }
+    transaction
+        .commit()
+        .map_err(|err| format!("failed to commit prompt-turn schema migration: {err}"))
+}
+
+fn latest_user_turn_column_exists(connection: &Connection) -> Result<bool, String> {
+    let mut statement = connection
+        .prepare("PRAGMA table_info(user_prompt_history)")
+        .map_err(|err| err.to_string())?;
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|err| err.to_string())?;
+    for column in columns {
+        if column.map_err(|err| err.to_string())? == "latest_user_turn_only" {
             return Ok(true);
         }
     }
@@ -871,6 +973,181 @@ mod tests {
             }],
             ..UserPromptHistoryFilters::default()
         }
+    }
+
+    #[test]
+    fn prompt_extraction_keeps_only_the_latest_responses_user_turn() {
+        let request = serde_json::json!({
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "older prompt"}]
+                },
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "older answer"}]
+                },
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "current prompt part one"},
+                        {"type": "input_text", "text": "current prompt part two"}
+                    ]
+                }
+            ]
+        });
+
+        assert_eq!(
+            extract_user_texts(&request),
+            (
+                vec![
+                    "current prompt part one".to_string(),
+                    "current prompt part two".to_string()
+                ],
+                false
+            )
+        );
+    }
+
+    #[test]
+    fn prompt_extraction_skips_responses_tool_continuations_without_new_user_turn() {
+        let request = serde_json::json!({
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "already submitted"}]
+                },
+                {
+                    "type": "function_call",
+                    "call_id": "call-local-test",
+                    "name": "inspect"
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call-local-test",
+                    "output": "local result"
+                }
+            ]
+        });
+
+        assert_eq!(extract_user_texts(&request), (Vec::new(), false));
+    }
+
+    #[test]
+    fn prompt_extraction_preserves_unwrapped_responses_text_segments() {
+        let request = serde_json::json!({"input": ["first segment", "second segment"]});
+
+        assert_eq!(
+            extract_user_texts(&request),
+            (
+                vec!["first segment".to_string(), "second segment".to_string()],
+                false
+            )
+        );
+    }
+
+    #[test]
+    fn prompt_extraction_keeps_only_the_latest_chat_user_turn() {
+        let request = serde_json::json!({
+            "messages": [
+                {"role": "system", "content": "system instructions"},
+                {"role": "user", "content": "older prompt"},
+                {"role": "assistant", "content": "older answer"},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "current prompt part one"},
+                        {"type": "text", "text": "current prompt part two"}
+                    ]
+                }
+            ]
+        });
+
+        assert_eq!(
+            extract_user_texts(&request),
+            (
+                vec![
+                    "current prompt part one".to_string(),
+                    "current prompt part two".to_string()
+                ],
+                false
+            )
+        );
+    }
+
+    #[test]
+    fn prompt_extraction_keeps_only_the_latest_google_user_turn() {
+        let request = serde_json::json!({
+            "contents": [
+                {"role": "user", "parts": [{"text": "older prompt"}]},
+                {"role": "model", "parts": [{"text": "older answer"}]},
+                {"role": "user", "parts": [{"text": "current prompt"}]}
+            ]
+        });
+
+        assert_eq!(
+            extract_user_texts(&request),
+            (vec!["current prompt".to_string()], false)
+        );
+    }
+
+    #[test]
+    fn prompt_extraction_truncates_only_the_latest_user_turn() {
+        let older_prompt = "x".repeat(MAX_STORED_TEXT_BYTES);
+        let request = serde_json::json!({
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": older_prompt}]
+                },
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "answer"}]
+                },
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "short current prompt"}]
+                }
+            ]
+        });
+
+        assert_eq!(
+            extract_user_texts(&request),
+            (vec!["short current prompt".to_string()], false)
+        );
+    }
+
+    #[test]
+    fn identical_prompts_in_separate_requests_remain_separate_history_entries() {
+        let db = TestDatabase::new();
+        let request = serde_json::json!({"input": "repeat this prompt"});
+        let (user_texts, truncated) = extract_user_texts(&request);
+        let mut first = prompt("same-text-request-one");
+        first.user_texts = user_texts.clone();
+        first.truncated = truncated;
+        let mut second = prompt("same-text-request-two");
+        second.user_texts = user_texts;
+        second.truncated = truncated;
+
+        append_batch(&db.cfg, &[first, second]).unwrap();
+        let result = load(&db.cfg, &UserPromptHistoryFilters::default(), None, None).unwrap();
+
+        assert_eq!(result.prompts.len(), 2);
+        assert!(result
+            .prompts
+            .iter()
+            .all(|entry| entry.user_texts == ["repeat this prompt"]));
+        assert!(result
+            .prompts
+            .iter()
+            .all(|entry| entry.latest_user_turn_only));
     }
 
     #[test]
@@ -1116,6 +1393,7 @@ mod tests {
 
         let result = load(&db.cfg, &UserPromptHistoryFilters::default(), None, None).unwrap();
         assert_eq!(result.prompts.len(), 1);
+        assert!(!result.prompts[0].latest_user_turn_only);
         assert_eq!(
             result.prompts[0].contexts[0].successful_attempt_recorded,
             None
