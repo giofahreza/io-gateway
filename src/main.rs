@@ -11508,7 +11508,12 @@ async fn dashboard() -> impl IntoResponse {
         if (record.model) addMeta('Model: ' + String(record.model));
         (Array.isArray(record.contexts) ? record.contexts : []).forEach(function(context) {
           const route = [providerLabels[context.provider] || context.provider, context.account_key, context.model].filter(Boolean).join(' · ');
-          addMeta('Route: ' + route);
+          const outcome = context.successful_attempt_recorded === true
+            ? 'successful attempt recorded'
+            : context.successful_attempt_recorded === false
+              ? 'failed attempts only'
+              : 'outcome unknown';
+          addMeta('Route: ' + route + ' (' + outcome + ')');
         });
         if (!record.contexts || !record.contexts.length) {
           addMeta('Provider/account: unavailable for this request');
@@ -31399,6 +31404,7 @@ fn append_usage_history(state: &AppState, entry: usage_store::UsageHistoryEntry)
                     provider: entry.provider.clone(),
                     account_key: entry.account_key.clone(),
                     model: entry.model.clone(),
+                    successful_attempt_recorded: entry.success,
                 },
             ))
             .is_err()

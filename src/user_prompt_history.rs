@@ -32,6 +32,7 @@ pub(crate) struct UserPromptContextEntry {
     pub provider: String,
     pub account_key: String,
     pub model: Option<String>,
+    pub successful_attempt_recorded: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -39,6 +40,7 @@ pub(crate) struct StoredUserPromptContext {
     pub provider: String,
     pub account_key: String,
     pub model: Option<String>,
+    pub successful_attempt_recorded: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -284,7 +286,9 @@ pub(crate) fn load(
     if !context_clauses.is_empty() {
         clauses.push(format!(
             "EXISTS (SELECT 1 FROM user_prompt_contexts c
-             WHERE c.request_id = p.request_id AND {})",
+             WHERE c.request_id = p.request_id
+               AND c.successful_attempt_recorded = 1
+               AND {})",
             context_clauses.join(" AND ")
         ));
         values.extend(context_values);
@@ -342,7 +346,8 @@ pub(crate) fn load(
     prompts.truncate(limit);
     let mut context_statement = connection
         .prepare(
-            "SELECT provider, account_key, model FROM user_prompt_contexts
+            "SELECT provider, account_key, model, successful_attempt_recorded
+             FROM user_prompt_contexts
              WHERE request_id = ?1 ORDER BY provider, account_key, model",
         )
         .map_err(|err| err.to_string())?;
@@ -353,6 +358,9 @@ pub(crate) fn load(
                     provider: row.get(0)?,
                     account_key: row.get(1)?,
                     model: row.get(2)?,
+                    successful_attempt_recorded: row
+                        .get::<_, Option<i64>>(3)?
+                        .map(|value| value != 0),
                 })
             })
             .map_err(|err| err.to_string())?
@@ -395,9 +403,16 @@ pub(crate) fn append_context_batch(
     {
         let mut statement = transaction
             .prepare_cached(
-                "INSERT OR IGNORE INTO user_prompt_contexts (
-                    request_id, provider, account_key, model
-                ) VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO user_prompt_contexts (
+                    request_id, provider, account_key, model,
+                    successful_attempt_recorded
+                ) VALUES (?1, ?2, ?3, ?4, ?5)
+                ON CONFLICT(request_id, provider, account_key, model) DO UPDATE SET
+                    successful_attempt_recorded = CASE
+                        WHEN excluded.successful_attempt_recorded = 1 THEN 1
+                        WHEN user_prompt_contexts.successful_attempt_recorded IS NULL THEN NULL
+                        ELSE user_prompt_contexts.successful_attempt_recorded
+                    END",
             )
             .map_err(|err| err.to_string())?;
         for entry in entries {
@@ -407,6 +422,7 @@ pub(crate) fn append_context_batch(
                     entry.provider,
                     entry.account_key,
                     entry.model.as_deref().unwrap_or_default(),
+                    entry.successful_attempt_recorded,
                 ])
                 .map_err(|err| format!("failed to append user-prompt route context: {err}"))?;
         }
@@ -587,7 +603,7 @@ fn open_connection(cfg: &crate::Config) -> Result<Connection, String> {
         ensure_private_prompt_directory(parent)?;
     }
     ensure_private_database_file(&path)?;
-    let connection = Connection::open(&path)
+    let mut connection = Connection::open(&path)
         .map_err(|err| format!("failed to open private user-prompt database: {err}"))?;
     connection
         .busy_timeout(std::time::Duration::from_secs(5))
@@ -622,14 +638,56 @@ fn open_connection(cfg: &crate::Config) -> Result<Connection, String> {
                 provider TEXT NOT NULL,
                 account_key TEXT NOT NULL,
                 model TEXT NOT NULL DEFAULT '',
+                successful_attempt_recorded INTEGER
+                    CHECK(successful_attempt_recorded IS NULL OR successful_attempt_recorded IN (0, 1)),
                 UNIQUE(request_id, provider, account_key, model)
              );
              CREATE INDEX IF NOT EXISTS idx_user_prompt_contexts_provider_account_model
                 ON user_prompt_contexts(provider, account_key, model, request_id);",
         )
         .map_err(|err| err.to_string())?;
+    ensure_context_outcome_column(&mut connection)?;
     ensure_private_sqlite_files(cfg)?;
     Ok(connection)
+}
+
+fn ensure_context_outcome_column(connection: &mut Connection) -> Result<(), String> {
+    if context_outcome_column_exists(connection)? {
+        return Ok(());
+    }
+
+    // Take a write lock and check again so simultaneous connections cannot
+    // race while upgrading an existing prompt-history database.
+    let transaction = connection
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|err| format!("failed to start prompt-context schema migration: {err}"))?;
+    if !context_outcome_column_exists(&transaction)? {
+        transaction
+            .execute_batch(
+                "ALTER TABLE user_prompt_contexts
+                 ADD COLUMN successful_attempt_recorded INTEGER
+                 CHECK(successful_attempt_recorded IS NULL OR successful_attempt_recorded IN (0, 1))",
+            )
+            .map_err(|err| format!("failed to add prompt-context outcome column: {err}"))?;
+    }
+    transaction
+        .commit()
+        .map_err(|err| format!("failed to commit prompt-context schema migration: {err}"))
+}
+
+fn context_outcome_column_exists(connection: &Connection) -> Result<bool, String> {
+    let mut statement = connection
+        .prepare("PRAGMA table_info(user_prompt_contexts)")
+        .map_err(|err| err.to_string())?;
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|err| err.to_string())?;
+    for column in columns {
+        if column.map_err(|err| err.to_string())? == "successful_attempt_recorded" {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn prompt_db_path(cfg: &crate::Config) -> PathBuf {
@@ -741,4 +799,334 @@ fn ensure_private_sqlite_files(cfg: &crate::Config) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::usage_store::ContextPair;
+
+    struct TestDatabase {
+        cfg: crate::Config,
+        root: PathBuf,
+    }
+
+    impl TestDatabase {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "io-gateway-prompt-history-tests-{}",
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&root).unwrap();
+            let cfg = serde_json::from_value(serde_json::json!({
+                "listen": "127.0.0.1:0",
+                "upstream_base": "https://example.test",
+                "proxy_api_key": "",
+                "tokens": [],
+                "auth_dir": root.to_string_lossy().to_string()
+            }))
+            .unwrap();
+            Self { cfg, root }
+        }
+    }
+
+    impl Drop for TestDatabase {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn prompt(request_id: &str) -> UserPromptHistoryEntry {
+        UserPromptHistoryEntry {
+            request_id: request_id.to_string(),
+            recorded_at: "2026-12-17T00:00:00Z".to_string(),
+            api_key_id: "key-1".to_string(),
+            request_path: "/v1/responses".to_string(),
+            model: Some("client-model".to_string()),
+            user_texts: vec!["retry this request".to_string()],
+            truncated: false,
+        }
+    }
+
+    fn route_context(
+        request_id: &str,
+        provider: &str,
+        account_key: &str,
+        successful_attempt_recorded: bool,
+    ) -> UserPromptContextEntry {
+        UserPromptContextEntry {
+            request_id: request_id.to_string(),
+            provider: provider.to_string(),
+            account_key: account_key.to_string(),
+            model: Some("upstream-model".to_string()),
+            successful_attempt_recorded,
+        }
+    }
+
+    fn account_filter(provider: &str, account_key: &str) -> UserPromptHistoryFilters {
+        UserPromptHistoryFilters {
+            account_options: vec![ContextPair {
+                provider: provider.to_string(),
+                value: account_key.to_string(),
+            }],
+            ..UserPromptHistoryFilters::default()
+        }
+    }
+
+    #[test]
+    fn prompt_history_retry_filter_matches_only_successful_route() {
+        let db = TestDatabase::new();
+        append_batch(&db.cfg, &[prompt("failover-request")]).unwrap();
+        append_context_batch(
+            &db.cfg,
+            &[
+                route_context("failover-request", "provider-a", "account-a", false),
+                route_context("failover-request", "provider-b", "account-b", true),
+            ],
+        )
+        .unwrap();
+
+        let failed_route = load(
+            &db.cfg,
+            &account_filter("provider-a", "account-a"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(failed_route.prompts.is_empty());
+        let failed_provider = load(
+            &db.cfg,
+            &UserPromptHistoryFilters {
+                providers: vec!["provider-a".to_string()],
+                ..UserPromptHistoryFilters::default()
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(failed_provider.prompts.is_empty());
+        let failed_model = load(
+            &db.cfg,
+            &UserPromptHistoryFilters {
+                model_options: vec![ContextPair {
+                    provider: "provider-a".to_string(),
+                    value: "upstream-model".to_string(),
+                }],
+                ..UserPromptHistoryFilters::default()
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(failed_model.prompts.is_empty());
+
+        let successful_route = load(
+            &db.cfg,
+            &account_filter("provider-b", "account-b"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(successful_route.prompts.len(), 1);
+        let successful_provider = load(
+            &db.cfg,
+            &UserPromptHistoryFilters {
+                providers: vec!["provider-b".to_string()],
+                ..UserPromptHistoryFilters::default()
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(successful_provider.prompts.len(), 1);
+        let successful_model = load(
+            &db.cfg,
+            &UserPromptHistoryFilters {
+                model_options: vec![ContextPair {
+                    provider: "provider-b".to_string(),
+                    value: "upstream-model".to_string(),
+                }],
+                ..UserPromptHistoryFilters::default()
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(successful_model.prompts.len(), 1);
+        assert_eq!(successful_route.prompts[0].contexts.len(), 2);
+        assert_eq!(
+            successful_route.prompts[0].contexts[0].successful_attempt_recorded,
+            Some(false)
+        );
+        assert_eq!(
+            successful_route.prompts[0].contexts[1].successful_attempt_recorded,
+            Some(true)
+        );
+
+        append_batch(&db.cfg, &[prompt("failed-only-request")]).unwrap();
+        append_context_batch(
+            &db.cfg,
+            &[route_context(
+                "failed-only-request",
+                "provider-a",
+                "account-a",
+                false,
+            )],
+        )
+        .unwrap();
+        let failed_only_unfiltered =
+            load(&db.cfg, &UserPromptHistoryFilters::default(), None, None).unwrap();
+        assert!(failed_only_unfiltered
+            .prompts
+            .iter()
+            .any(|prompt| prompt.request_id == "failed-only-request"));
+        let failed_only_filtered = load(
+            &db.cfg,
+            &account_filter("provider-a", "account-a"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(failed_only_filtered.prompts.is_empty());
+
+        append_batch(&db.cfg, &[prompt("reverse-failover-request")]).unwrap();
+        append_context_batch(
+            &db.cfg,
+            &[
+                route_context("reverse-failover-request", "provider-a", "account-a", true),
+                route_context("reverse-failover-request", "provider-b", "account-b", false),
+            ],
+        )
+        .unwrap();
+        let reverse_success = load(
+            &db.cfg,
+            &account_filter("provider-a", "account-a"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(reverse_success
+            .prompts
+            .iter()
+            .any(|prompt| prompt.request_id == "reverse-failover-request"));
+        let reverse_failure = load(
+            &db.cfg,
+            &account_filter("provider-b", "account-b"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(reverse_failure
+            .prompts
+            .iter()
+            .all(|prompt| prompt.request_id != "reverse-failover-request"));
+
+        // Failed and rejected requests remain available without route filters.
+        let unfiltered = load(&db.cfg, &UserPromptHistoryFilters::default(), None, None).unwrap();
+        assert_eq!(unfiltered.prompts.len(), 3);
+    }
+
+    #[test]
+    fn prompt_history_same_route_retry_records_success_without_duplicate_context() {
+        let db = TestDatabase::new();
+        append_batch(&db.cfg, &[prompt("same-route-request")]).unwrap();
+        append_context_batch(
+            &db.cfg,
+            &[route_context(
+                "same-route-request",
+                "provider-a",
+                "account-a",
+                false,
+            )],
+        )
+        .unwrap();
+        append_context_batch(
+            &db.cfg,
+            &[route_context(
+                "same-route-request",
+                "provider-a",
+                "account-a",
+                false,
+            )],
+        )
+        .unwrap();
+        append_context_batch(
+            &db.cfg,
+            &[route_context(
+                "same-route-request",
+                "provider-a",
+                "account-a",
+                true,
+            )],
+        )
+        .unwrap();
+
+        let result = load(
+            &db.cfg,
+            &account_filter("provider-a", "account-a"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(result.prompts.len(), 1);
+        assert_eq!(result.prompts[0].contexts.len(), 1);
+        assert_eq!(
+            result.prompts[0].contexts[0].successful_attempt_recorded,
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn prompt_history_migrates_legacy_contexts_as_unknown_and_excludes_them_from_route_filters() {
+        let db = TestDatabase::new();
+        let path = prompt_db_path(&db.cfg);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE user_prompt_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    request_id TEXT NOT NULL UNIQUE,
+                    recorded_at TEXT NOT NULL,
+                    api_key_id TEXT NOT NULL,
+                    request_path TEXT NOT NULL,
+                    model TEXT,
+                    user_texts TEXT NOT NULL,
+                    truncated INTEGER NOT NULL
+                 );
+                 CREATE TABLE user_prompt_contexts (
+                    request_id TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    account_key TEXT NOT NULL,
+                    model TEXT NOT NULL DEFAULT '',
+                    UNIQUE(request_id, provider, account_key, model)
+                 );
+                 INSERT INTO user_prompt_history (
+                    request_id, recorded_at, api_key_id, request_path, model, user_texts, truncated
+                 ) VALUES (
+                    'legacy-request', '2026-12-17T00:00:00Z', 'key-1', '/v1/responses',
+                    'client-model', '[\"legacy prompt\"]', 0
+                 );
+                 INSERT INTO user_prompt_contexts (
+                    request_id, provider, account_key, model
+                 ) VALUES ('legacy-request', 'provider-a', 'account-a', 'upstream-model');",
+            )
+            .unwrap();
+        drop(connection);
+
+        let result = load(&db.cfg, &UserPromptHistoryFilters::default(), None, None).unwrap();
+        assert_eq!(result.prompts.len(), 1);
+        assert_eq!(
+            result.prompts[0].contexts[0].successful_attempt_recorded,
+            None
+        );
+        let filtered = load(
+            &db.cfg,
+            &account_filter("provider-a", "account-a"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(filtered.prompts.is_empty());
+    }
 }
