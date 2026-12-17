@@ -1,6 +1,6 @@
 use axum::http::{HeaderMap, StatusCode};
-use bytes::Bytes;
-use std::collections::HashMap;
+use bytes::{Bytes, BytesMut};
+use std::{collections::HashMap, ops::Range};
 
 #[derive(Clone, Debug)]
 pub struct MultipartPart {
@@ -8,6 +8,7 @@ pub struct MultipartPart {
     pub filename: Option<String>,
     pub content_type: Option<String>,
     pub data: Bytes,
+    data_range: Range<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -27,6 +28,51 @@ impl MultipartForm {
         }
         std::str::from_utf8(&part.data).ok()
     }
+}
+
+pub fn is_multipart_content_type(headers: &HeaderMap) -> bool {
+    headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|media_type| {
+            media_type
+                .trim()
+                .eq_ignore_ascii_case("multipart/form-data")
+        })
+}
+
+/// Rewrites one text field without re-encoding any multipart framing or data.
+/// The callback receives the original field value and can decline a rewrite.
+pub fn rewrite_text_field(
+    headers: &HeaderMap,
+    body: &Bytes,
+    field_name: &str,
+    replacement: impl FnOnce(&str) -> Option<String>,
+) -> Result<Option<Bytes>, &'static str> {
+    let form = parse_multipart(headers, body)?;
+    let Some(part) = form.first(field_name) else {
+        return Ok(None);
+    };
+    if part.filename.is_some() {
+        return Ok(None);
+    }
+    let Ok(value) = std::str::from_utf8(&part.data) else {
+        return Ok(None);
+    };
+    let Some(replacement) = replacement(value) else {
+        return Ok(None);
+    };
+    if replacement.chars().any(char::is_control) {
+        return Ok(None);
+    }
+
+    let range = part.data_range.clone();
+    let mut rewritten = BytesMut::with_capacity(body.len() - range.len() + replacement.len());
+    rewritten.extend_from_slice(&body[..range.start]);
+    rewritten.extend_from_slice(replacement.as_bytes());
+    rewritten.extend_from_slice(&body[range.end..]);
+    Ok(Some(rewritten.freeze()))
 }
 
 pub fn parse_multipart(headers: &HeaderMap, body: &Bytes) -> Result<MultipartForm, &'static str> {
@@ -85,11 +131,13 @@ pub fn parse_multipart(headers: &HeaderMap, body: &Bytes) -> Result<MultipartFor
         let boundary_start = find_bytes(&body[data_start..], &next_boundary)
             .map(|index| data_start + index)
             .ok_or("multipart/form-data part is missing its closing boundary")?;
+        let data_range = data_start..boundary_start;
         parts.push(MultipartPart {
             name,
             filename,
             content_type: part_content_type,
-            data: body.slice(data_start..boundary_start),
+            data: body.slice(data_range.clone()),
+            data_range,
         });
         position = boundary_start + 2;
     }
@@ -182,6 +230,44 @@ pub fn multipart_text_fields(form: &MultipartForm) -> HashMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ac_002_rewrite_model_field_preserves_multipart_bytes() {
+        let boundary = "rewrite-audio-boundary";
+        let headers = {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                axum::http::header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}")
+                    .parse()
+                    .unwrap(),
+            );
+            headers
+        };
+        let body = Bytes::from_static(
+            b"--rewrite-audio-boundary\r\nContent-Disposition: form-data; name=\"model\"\r\nX-Part: keep-this-header\r\n\r\n whisper-1 \r\n--rewrite-audio-boundary\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\nen\r\n--rewrite-audio-boundary\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nproduct names\r\n--rewrite-audio-boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"sample.wav\"\r\nContent-Type: audio/wav\r\nX-File-Part: preserve\r\n\r\nRIFF\x00\xffWAVE\x01audio\r\n--rewrite-audio-boundary--\r\n",
+        );
+        let expected = Bytes::from_static(
+            b"--rewrite-audio-boundary\r\nContent-Disposition: form-data; name=\"model\"\r\nX-Part: keep-this-header\r\n\r\ncmp:qwen-audio-3.0-asr-flash\r\n--rewrite-audio-boundary\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\nen\r\n--rewrite-audio-boundary\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nproduct names\r\n--rewrite-audio-boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"sample.wav\"\r\nContent-Type: audio/wav\r\nX-File-Part: preserve\r\n\r\nRIFF\x00\xffWAVE\x01audio\r\n--rewrite-audio-boundary--\r\n",
+        );
+
+        let rewritten = rewrite_text_field(&headers, &body, "model", |value| {
+            assert_eq!(value, " whisper-1 ");
+            Some("cmp:qwen-audio-3.0-asr-flash".to_string())
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(rewritten, expected);
+
+        let form = parse_multipart(&headers, &rewritten).unwrap();
+        assert_eq!(form.text("model"), Some("cmp:qwen-audio-3.0-asr-flash"));
+        assert_eq!(form.text("language"), Some("en"));
+        assert_eq!(form.text("prompt"), Some("product names"));
+        assert_eq!(
+            form.first("file").unwrap().data.as_ref(),
+            b"RIFF\x00\xffWAVE\x01audio"
+        );
+    }
 
     #[test]
     fn ac_004_parses_multipart_audio_and_text_fields_without_reencoding_file_bytes() {

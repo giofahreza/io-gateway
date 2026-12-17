@@ -1084,12 +1084,37 @@ fn apply_model_name_override(
     serde_json::to_vec(&value).map(Bytes::from).unwrap_or(body)
 }
 
+fn apply_model_name_override_for_request(
+    body: Bytes,
+    headers: &HeaderMap,
+    path: &str,
+    method: &Method,
+    overrides: &ModelNameOverrides,
+    source_api: SourceApi,
+) -> Bytes {
+    if *method == Method::POST
+        && normalize_v1_path(path) == "audio/transcriptions"
+        && source::v1::audio::is_multipart_content_type(headers)
+    {
+        return source::v1::audio::rewrite_text_field(headers, &body, "model", |model| {
+            overrides
+                .replacement(source_api, model.trim())
+                .map(|replacement| replacement.trim().to_string())
+        })
+        .ok()
+        .flatten()
+        .unwrap_or(body);
+    }
+
+    apply_model_name_override(body, overrides, source_api)
+}
+
 #[cfg(test)]
 mod model_name_override_tests {
     use super::{
-        apply_model_name_override, detect_source_api, model_override_source_api,
-        source_error_response, validate_model_name_overrides, ApiModelNameOverrides,
-        ModelNameOverrides, SourceApi,
+        apply_model_name_override, apply_model_name_override_for_request, detect_source_api,
+        model_override_source_api, source_error_response, validate_model_name_overrides,
+        ApiModelNameOverrides, ModelNameOverrides, SourceApi,
     };
     use axum::{
         body::to_bytes,
@@ -1116,6 +1141,122 @@ mod model_name_override_tests {
             .as_str()
             .unwrap()
             .to_string()
+    }
+
+    fn multipart_headers(boundary: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}")
+                .parse()
+                .unwrap(),
+        );
+        headers
+    }
+
+    fn multipart_transcription_body(boundary: &str, model: &str) -> Bytes {
+        let mut body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
+        )
+        .into_bytes();
+        body.extend_from_slice(b"RIFF\x00\xffaudio");
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        Bytes::from(body)
+    }
+
+    #[test]
+    fn ac_001_multipart_override_preserves_precedence_exact_match_and_trim_behavior() {
+        let overrides = ModelNameOverrides {
+            global: HashMap::from([
+                (
+                    "whisper-1".to_string(),
+                    "cmp:qwen-audio-3.0-tts-plus".to_string(),
+                ),
+                (
+                    "global-asr".to_string(),
+                    " cmp:qwen-audio-3.0-asr-flash ".to_string(),
+                ),
+            ]),
+            apis: ApiModelNameOverrides {
+                v1: HashMap::from([(
+                    "whisper-1".to_string(),
+                    " cmp:qwen-audio-3.0-asr-flash ".to_string(),
+                )]),
+                ..ApiModelNameOverrides::default()
+            },
+        };
+        let headers = multipart_headers("override-unit-boundary");
+
+        let path = "/v1/audio/transcriptions";
+        let uri: Uri = path.parse().unwrap();
+        let mapped = apply_model_name_override_for_request(
+            multipart_transcription_body("override-unit-boundary", "  whisper-1  "),
+            &headers,
+            path,
+            &Method::POST,
+            &overrides,
+            SourceApi::V1,
+        );
+        assert_eq!(
+            crate::source::v1::audio::model_from_multipart(&headers, &mapped).unwrap(),
+            "cmp:qwen-audio-3.0-asr-flash"
+        );
+        let routed =
+            crate::source::route_request(path, &uri, &Method::POST, &headers, mapped).unwrap();
+        assert_eq!(routed.target, crate::source::TargetModel::Compatible);
+        assert_eq!(
+            crate::source::v1::audio::model_from_multipart(&headers, &routed.upstream_body)
+                .unwrap(),
+            "cmp:qwen-audio-3.0-asr-flash"
+        );
+
+        let path = "/audio/transcriptions";
+        let global = apply_model_name_override_for_request(
+            multipart_transcription_body("override-unit-boundary", "global-asr"),
+            &headers,
+            path,
+            &Method::POST,
+            &overrides,
+            SourceApi::V1,
+        );
+        assert_eq!(
+            crate::source::v1::audio::model_from_multipart(&headers, &global).unwrap(),
+            "cmp:qwen-audio-3.0-asr-flash"
+        );
+
+        for unmatched in ["Whisper-1", "unmapped-model"] {
+            let body = multipart_transcription_body("override-unit-boundary", unmatched);
+            assert_eq!(
+                apply_model_name_override_for_request(
+                    body.clone(),
+                    &headers,
+                    "/v1/audio/transcriptions",
+                    &Method::POST,
+                    &overrides,
+                    SourceApi::V1,
+                ),
+                body
+            );
+        }
+    }
+
+    #[test]
+    fn ac_005_json_model_override_behavior_is_unchanged() {
+        let body = Bytes::from_static(br#"{"model":"claude-sonnet-5","input":"hello"}"#);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        );
+        let rewritten = apply_model_name_override_for_request(
+            body,
+            &headers,
+            "/v1/responses",
+            &Method::POST,
+            &overrides(),
+            SourceApi::V1,
+        );
+        assert_eq!(model_from(rewritten), "cod:gpt-5.4");
     }
 
     #[test]
@@ -19034,6 +19175,7 @@ mod media_route_tests {
         authorization: Option<String>,
         dashscope_sse: Option<String>,
         dashscope_async: Option<String>,
+        content_length: Option<usize>,
         body: Bytes,
     }
 
@@ -19074,6 +19216,10 @@ mod media_route_tests {
                 .get("X-DashScope-Async")
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_string),
+            content_length: headers
+                .get(header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse().ok()),
             body,
         });
         let output = if uri.path() == "/api/v1/services/aigc/video-generation/video-synthesis" {
@@ -19159,6 +19305,10 @@ mod media_route_tests {
                 .get("X-DashScope-Async")
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_string),
+            content_length: headers
+                .get(header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse().ok()),
             body,
         });
         StatusCode::NOT_FOUND.into_response()
@@ -19805,6 +19955,157 @@ mod media_route_tests {
             "input_audio"
         );
         drop(requests);
+        mock_handle.abort();
+        state.compatible_accounts.lock().unwrap().clear();
+    }
+
+    #[tokio::test]
+    async fn ac_003_mapped_multipart_transcription_reaches_compatible_handler() {
+        let (base_url, capture, mock_handle) = spawn_http_mock().await;
+        let state = test_app_state();
+        configure_qwen_account(&state, &base_url);
+        *state.model_name_overrides.lock().unwrap() = ModelNameOverrides {
+            global: HashMap::from([
+                (
+                    "whisper-1".to_string(),
+                    "cmp:qwen-audio-3.0-tts-plus".to_string(),
+                ),
+                (
+                    "client-asr".to_string(),
+                    "cmp:qwen-audio-3.0-asr-flash".to_string(),
+                ),
+            ]),
+            apis: ApiModelNameOverrides {
+                v1: HashMap::from([(
+                    "whisper-1".to_string(),
+                    "cmp:qwen-audio-3.0-asr-flash".to_string(),
+                )]),
+                ..ApiModelNameOverrides::default()
+            },
+        };
+        let app = proxy_router(state.clone());
+        let boundary = "override-asr-boundary";
+        let audio = b"RIFF\x00\xffWAVE\x00audio\x01";
+        let build_body = |model: &str| {
+            let mut body = format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\nen\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nproduct names\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"sample.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
+            )
+            .into_bytes();
+            body.extend_from_slice(audio);
+            body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+            Bytes::from(body)
+        };
+
+        for (path, model) in [
+            ("/v1/audio/transcriptions", "  whisper-1  "),
+            ("/audio/transcriptions", "client-asr"),
+        ] {
+            let body = build_body(model);
+            let mut request = authorized_request(Method::POST, path, Body::from(body.clone()));
+            request.headers_mut().insert(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}")
+                    .parse()
+                    .unwrap(),
+            );
+            request.headers_mut().insert(
+                header::CONTENT_LENGTH,
+                (body.len() + 17).to_string().parse().unwrap(),
+            );
+
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            let response_body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let response_json: Value = serde_json::from_slice(&response_body).unwrap();
+            assert_eq!(response_json["text"], "Hello.");
+        }
+
+        let requests = capture.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        for request in requests.iter() {
+            assert_eq!(
+                request.path,
+                "/api/v1/services/aigc/multimodal-generation/generation"
+            );
+            assert!(request
+                .content_length
+                .map_or(true, |length| length == request.body.len()));
+            let payload: Value = serde_json::from_slice(&request.body).unwrap();
+            assert_eq!(payload["model"], "qwen-audio-3.0-asr-flash");
+            assert_eq!(payload["parameters"]["language_hints"][0], "en");
+            let content = &payload["input"]["messages"][0]["content"];
+            assert_eq!(content[0]["text"], "product names");
+            assert_eq!(
+                content[1]["input_audio"]["data"],
+                format!(
+                    "data:audio/wav;base64,{}",
+                    base64::Engine::encode(&base64::engine::general_purpose::STANDARD, audio)
+                )
+            );
+        }
+        drop(requests);
+
+        mock_handle.abort();
+        state.compatible_accounts.lock().unwrap().clear();
+    }
+
+    #[tokio::test]
+    async fn ac_004_multipart_override_keeps_validation_and_malformed_body_rejections() {
+        let (base_url, capture, mock_handle) = spawn_http_mock().await;
+        let state = test_app_state();
+        configure_qwen_account(&state, &base_url);
+        *state.model_name_overrides.lock().unwrap() = ModelNameOverrides {
+            apis: ApiModelNameOverrides {
+                v1: HashMap::from([
+                    (
+                        "unsupported-asr".to_string(),
+                        "cmp:qwen-audio-3.0-tts-plus".to_string(),
+                    ),
+                    (
+                        "whisper-1".to_string(),
+                        "cmp:qwen-audio-3.0-asr-flash".to_string(),
+                    ),
+                ]),
+                ..ApiModelNameOverrides::default()
+            },
+            ..ModelNameOverrides::default()
+        };
+        let app = proxy_router(state.clone());
+        let boundary = "invalid-override-asr-boundary";
+        let mut requests = Vec::new();
+        for model in ["unmapped-unprefixed", "unsupported-asr"] {
+            let body = format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"sample.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFFaudio\r\n--{boundary}--\r\n"
+            );
+            let mut request =
+                authorized_request(Method::POST, "/v1/audio/transcriptions", Body::from(body));
+            request.headers_mut().insert(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}")
+                    .parse()
+                    .unwrap(),
+            );
+            requests.push(request);
+        }
+        let mut malformed = authorized_request(
+            Method::POST,
+            "/v1/audio/transcriptions",
+            Body::from("not a multipart body"),
+        );
+        malformed.headers_mut().insert(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}")
+                .parse()
+                .unwrap(),
+        );
+        requests.push(malformed);
+
+        for request in requests {
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+        assert!(capture.requests.lock().unwrap().is_empty());
+
         mock_handle.abort();
         state.compatible_accounts.lock().unwrap().clear();
     }
@@ -21874,7 +22175,14 @@ async fn proxy(
     }
 
     let overrides = state.model_name_overrides.lock().unwrap().clone();
-    let body_bytes = apply_model_name_override(body_bytes, &overrides, model_override_api);
+    let body_bytes = apply_model_name_override_for_request(
+        body_bytes,
+        &headers,
+        &raw_path,
+        &method,
+        &overrides,
+        model_override_api,
+    );
     let routed = match route_request(&raw_path, &uri, &method, &headers, body_bytes) {
         Ok(r) => r,
         Err(e) => {
