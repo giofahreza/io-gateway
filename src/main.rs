@@ -4526,7 +4526,18 @@ async fn dashboard() -> impl IntoResponse {
         gap: 10px;
         margin: 0 0 10px;
       }
+      #contextFilterControls .context-history-actions {
+        flex: 1 1 280px;
+        min-width: 280px;
+        margin: 0;
+      }
       .context-history-actions .muted { margin: 0; font-size: 12px; }
+      #contextFilterControls .context-history-actions .muted { flex: 1 1 auto; min-width: 0; }
+      #contextFilterControls .context-history-actions button { flex: 0 0 auto; white-space: nowrap; }
+      @media (min-width: 1200px) {
+        #contextFilterControls .context-filter-picker { min-width: 130px; }
+        #contextFilterControls .context-date-picker { min-width: 210px; }
+      }
       .prompt-history-modal-card { max-width: 980px; }
       .prompt-history-modal-card > h2 { margin: 0 50px 6px 0; font-size: 20px; }
       .prompt-history-intro { margin: 0 0 14px; color: var(--muted); line-height: 1.45; }
@@ -6128,6 +6139,7 @@ async fn dashboard() -> impl IntoResponse {
         #contextFilterControls { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
         #contextFilterControls > .chart-field:first-child { grid-column: 1 / -1; }
         #contextFilterControls .context-filter-picker, #contextFilterControls .context-date-picker { min-width: 0; width: 100%; }
+        #contextFilterControls > .context-history-actions { grid-column: 1 / -1; min-width: 0; flex-direction: column; align-items: stretch; }
         #contextFilterControls > .chart-field:nth-child(2n + 3) .context-filter-menu { left: auto; right: 0; }
         .overview-value { overflow-wrap: anywhere; }
         .settings-tabs {
@@ -6268,13 +6280,13 @@ async fn dashboard() -> impl IntoResponse {
           <div class="chart-field"><span>Account</span><details class="context-filter-picker" data-field="account_key"><summary>Add accounts</summary><div class="context-filter-menu"><input type="search" aria-label="Search accounts" placeholder="Search accounts"><div class="context-filter-options"></div></div></details></div>
           <div class="chart-field"><span>API key</span><details class="context-filter-picker" data-field="api_key_id"><summary>Add API keys</summary><div class="context-filter-menu"><input type="search" aria-label="Search API keys" placeholder="Search API keys"><div class="context-filter-options"></div></div></details></div>
           <div class="chart-field"><span>Model</span><details class="context-filter-picker" data-field="model"><summary>Add models</summary><div class="context-filter-menu"><input type="search" aria-label="Search models" placeholder="Search models"><div class="context-filter-options"></div></div></details></div>
+          <div class="context-history-actions">
+            <span class="muted">Uses the current time, provider, account, API key, and model filters.</span>
+            <button type="button" id="contextPromptHistoryBtn" class="secondary-button">See prompt history</button>
+          </div>
         </div>
         <div id="contextFilterPills" class="context-filter-pills" aria-label="Selected filters"></div>
         <p id="contextFilterError" role="status" class="muted"></p>
-        <div class="context-history-actions">
-          <span class="muted">Uses the current time, provider, account, API key, and model filters.</span>
-          <button type="button" id="contextPromptHistoryBtn" class="secondary-button">See prompt history</button>
-        </div>
         <div class="chart-wrap"><canvas id="contextChart"></canvas></div>
       </details>
       <section class="custom-model-section" aria-labelledby="customModelsTitle">
